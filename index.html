@@ -1519,8 +1519,9 @@ input[type="text"]:focus { border-color: var(--btn); }
     placeObstacles: function (world, level, reserved) {
       this.obstacles = [];
       var wIdx = this.worldIndex(world);
-      // World 1 sparse; later worlds denser. Level also tightens spacing.
-      var spacing = Math.max(28, 100 - wIdx * 14 - level * 10);
+      // World 1 still the sparsest; later worlds/levels pack hazards closer.
+      // Keep gaps kid-fair: never block the whole road; spacing stays >= 26.
+      var spacing = Math.max(26, 56 - wIdx * 6 - level * 5);
       var lanes = this.LANES;
       var types;
       if (world.id === 'jungle') types = ['puddle', 'cone'];
