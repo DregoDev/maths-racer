@@ -1708,7 +1708,7 @@ input[type="text"]:focus { border-color: var(--btn); }
     spawnSmokePuff: function (wheelSide) {
       if (this.reducedMotion && this.smokeCount >= 4) return;
       var high = Profiles.data.settings.qualityHigh !== false;
-      var capAlive = this.reducedMotion ? 6 : (high ? this.MAX_SMOKE : 12);
+      var capAlive = this.reducedMotion ? 6 : (high ? this.MAX_SMOKE : 14);
       if (this.smokeCount >= capAlive) return;
       var carX = this.width / 2 + this.playerX * this.width * 0.18;
       var carY = this.height * 0.82;
@@ -1716,14 +1716,14 @@ input[type="text"]:focus { border-color: var(--btn); }
         var p = this.smoke[i];
         if (p.alive) continue;
         p.alive = true;
-        p.x = carX + wheelSide * 28 + (Math.random() - 0.5) * 6;
-        p.y = carY + 14 + (Math.random() - 0.5) * 4;
-        p.vx = (Math.random() - 0.5) * 30;
-        p.vy = 40 + Math.random() * 70; // drift "backwards" (down the screen behind the car)
-        p.maxLife = this.reducedMotion ? 0.55 : (0.9 + Math.random() * 0.7);
+        p.x = carX + wheelSide * 30 + (Math.random() - 0.5) * 8;
+        p.y = carY + 16 + (Math.random() - 0.5) * 5;
+        p.vx = wheelSide * (12 + Math.random() * 18) + (Math.random() - 0.5) * 20;
+        p.vy = 55 + Math.random() * 90; // drift "backwards" (down the screen behind the car)
+        p.maxLife = this.reducedMotion ? 0.6 : (1.05 + Math.random() * 0.7);
         p.life = p.maxLife;
-        p.r = 6 + Math.random() * 6;
-        p.alpha = this.reducedMotion ? 0.2 : (0.28 + Math.random() * 0.18);
+        p.r = 10 + Math.random() * 10;
+        p.alpha = this.reducedMotion ? 0.22 : (0.38 + Math.random() * 0.2);
         this.smokeCount++;
         return;
       }
@@ -1734,13 +1734,13 @@ input[type="text"]:focus { border-color: var(--btn); }
       if (kmh < 8) {
         this.launchArmed = true;
       }
-      if (this.launchArmed && kmh > 5 && kmh < 60 && this.speed > 0) {
-        if (this.launchSmokeTimer <= 0) this.launchSmokeTimer = this.reducedMotion ? 0.7 : 1.6;
+      if (this.launchArmed && kmh > 3 && kmh < 60 && this.speed > 0) {
+        if (this.launchSmokeTimer <= 0) this.launchSmokeTimer = this.reducedMotion ? 0.8 : 1.85;
       }
       if (this.launchSmokeTimer > 0) {
         this.launchSmokeTimer -= dt;
         if (kmh < 60) {
-          var rate = this.reducedMotion ? 0.12 : (Profiles.data.settings.qualityHigh ? 0.045 : 0.08);
+          var rate = this.reducedMotion ? 0.1 : (Profiles.data.settings.qualityHigh ? 0.028 : 0.05);
           this._smokeAcc = (this._smokeAcc || 0) + dt;
           while (this._smokeAcc >= rate) {
             this._smokeAcc -= rate;
