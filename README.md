@@ -16,13 +16,19 @@ Works offline once loaded. No accounts, no analytics, no network calls after the
 6. Correct answers celebrate and give a short speed boost. Wrong answers show a gentle teaching explanation — then tap **Try again**. There is no game over for maths mistakes.
 7. After the race, see stars, accuracy, and coins. Retry, go to the next level, or return Home.
 
-### Speech
+### Speech & sound
 
 Questions can be read aloud with the Web Speech API (English voices preferred: en-ZA → en-GB → en). Tap **Listen** to hear again. Use **Mute speech** on the welcome screen. If speech is unsupported, the game shows text only.
 
+**Sound FX** (separate from speech) uses the Web Audio API for tiny generated tones — engine hum, pickups, answers, checkpoint fanfare. No audio files. Sound unlocks on the first tap. **Haptics** uses `navigator.vibrate` where the phone supports it.
+
+### Car colours
+
+Spend stars on the welcome screen to unlock car colours. Your choice is saved in the player profile (older backups still load; new fields are added automatically).
+
 ### Quality
 
-**High quality** draws farther along the track. Turn it off on slower phones for a smoother frame rate.
+**High quality** draws farther along the track and allows more particles. Turn it off on slower phones for a smoother frame rate.
 
 ## Worlds & unlocks
 
