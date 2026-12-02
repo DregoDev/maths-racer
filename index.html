@@ -1723,8 +1723,8 @@ input[type="text"]:focus { border-color: var(--btn); }
         p.vy = -35 - Math.random() * 55; // billow up and back from the tyres
         p.maxLife = this.reducedMotion ? 0.6 : (1.05 + Math.random() * 0.7);
         p.life = p.maxLife;
-        p.r = 12 + Math.random() * 12;
-        p.alpha = this.reducedMotion ? 0.22 : (0.42 + Math.random() * 0.2);
+        p.r = 14 + Math.random() * 14;
+        p.alpha = this.reducedMotion ? 0.28 : (0.55 + Math.random() * 0.2);
         this.smokeCount++;
         return;
       }
@@ -2593,10 +2593,15 @@ input[type="text"]:focus { border-color: var(--btn); }
         for (var sm = 0; sm < this.smoke.length; sm++) {
           var puff = this.smoke[sm];
           if (!puff.alive) continue;
-          var a = puff.alpha * clamp(puff.life / puff.maxLife, 0, 1);
-          ctx.fillStyle = 'rgba(120,124,130,' + a + ')';
+          var fade = clamp(puff.life / puff.maxLife, 0, 1);
+          var a = puff.alpha * fade;
           ctx.beginPath();
+          ctx.fillStyle = 'rgba(90,94,100,' + a + ')';
           ctx.arc(puff.x, puff.y, puff.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.beginPath();
+          ctx.fillStyle = 'rgba(160,164,170,' + (a * 0.45) + ')';
+          ctx.arc(puff.x - puff.r * 0.2, puff.y - puff.r * 0.25, puff.r * 0.55, 0, Math.PI * 2);
           ctx.fill();
         }
       }
