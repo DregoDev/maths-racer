@@ -11,8 +11,8 @@ Works offline once loaded. No accounts, no analytics, no network calls after the
 1. Create or select a player on the welcome screen.
 2. Choose a world. Worlds unlock with stars (see below).
 3. Pick a level (1–3) and optionally turn on **Auto-drive** so the car stays on the road while you focus on the maths.
-4. Tap **START race**. Steer with the big LEFT / RIGHT buttons (or swipe / arrow keys / WASD on desktop).
-5. Drive through **5 checkpoint gates**. Each one pauses the race for one question with four big answers.
+4. Tap **START race**. Steer with the big LEFT / RIGHT buttons (or swipe / arrow keys / WASD on desktop). Coins and stars sit in changing lane patterns — you need to steer to collect them. Friendly cones, puddles and rocks only slow you briefly if you bump them (never a game over).
+5. Drive through **5 checkpoint gates**. Each one pauses the race for one question with four big answers. **Auto-drive** keeps you on the road and helps dodge obstacles, but it does not chase collectibles — steering yourself earns more stars.
 6. Correct answers celebrate and give a short speed boost. Wrong answers show a gentle teaching explanation — then tap **Try again**. There is no game over for maths mistakes.
 7. After the race, see stars, accuracy, and coins. Retry, go to the next level, or return Home.
 

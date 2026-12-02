@@ -1259,7 +1259,9 @@ input[type="text"]:focus { border-color: var(--btn); }
     checkpoints: [],
     nextCheckpoint: 0,
     coins: [],
+    obstacles: [],
     coinsCollected: 0,
+    starsCollected: 0,
     raceStars: 0,
     answersCorrect: 0,
     answersFirstTry: 0,
@@ -1267,6 +1269,8 @@ input[type="text"]:focus { border-color: var(--btn); }
     firstTryThisQ: true,
     currentQuestion: null,
     boostTimer: 0,
+    slowTimer: 0,
+    wobbleTimer: 0,
     leftHeld: false,
     rightHeld: false,
     lastTs: 0,
@@ -1275,6 +1279,10 @@ input[type="text"]:focus { border-color: var(--btn); }
     swipeStartX: null,
     celebrateUntil: 0,
     finished: false,
+    // Road lane offsets (playerX / collectible x). Pickup radius stays tight so lanes matter.
+    LANES: [-0.75, -0.4, 0, 0.4, 0.75],
+    PICKUP_RADIUS: 0.2,
+    OBSTACLE_HIT_RADIUS: 0.28,
 
     init: function () {
       this.canvas = el('race-canvas');
@@ -1346,7 +1354,14 @@ input[type="text"]:focus { border-color: var(--btn); }
       this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     },
 
-    buildTrack: function (world) {
+    worldIndex: function (world) {
+      for (var i = 0; i < WORLDS.length; i++) {
+        if (WORLDS[i].id === world.id) return i;
+      }
+      return 0;
+    },
+
+    buildTrack: function (world, level) {
       this.segments = [];
       var n = 900;
       for (var i = 0; i < n; i++) {
@@ -1390,17 +1405,165 @@ input[type="text"]:focus { border-color: var(--btn); }
 
       // checkpoints evenly
       this.checkpoints = [];
+      var reserved = {};
       for (var c = 1; c <= CHECKPOINTS; c++) {
         var segIndex = Math.floor((c / (CHECKPOINTS + 1)) * this.segments.length);
         this.checkpoints.push({ seg: segIndex, z: segIndex * this.segmentLength, hit: false });
         this.segments[segIndex].sprites.push({ type: 'gate', offset: 0, color: '#ffffff' });
+        for (var r = -8; r <= 8; r++) reserved[segIndex + r] = true;
       }
 
-      // coins
+      this.placeCollectibles(world, level || 1, reserved);
+      this.placeObstacles(world, level || 1, reserved);
+    },
+
+    laneBucket: function (x) {
+      if (x < -0.25) return 'left';
+      if (x > 0.25) return 'right';
+      return 'centre';
+    },
+
+    placeCollectibles: function (world, level, reserved) {
+      var lanes = this.LANES;
+      var wIdx = this.worldIndex(world);
+      var spacing = Math.max(6, 14 - wIdx - Math.floor(level / 2));
       this.coins = [];
-      for (var k = 20; k < this.segments.length - 20; k += 15) {
-        var cx = ((k % 3) - 1) * 0.45;
-        this.coins.push({ seg: k, z: k * this.segmentLength, x: cx, taken: false });
+      var patterns = ['zigzag', 'diagonal', 'altClusters', 'wave', 'fan'];
+      var seg = 24;
+      var patternI = 0;
+      var stepInPattern = 0;
+      var counts = { left: 0, centre: 0, right: 0 };
+
+      while (seg < this.segments.length - 24) {
+        while (reserved[seg]) seg++;
+        if (seg >= this.segments.length - 24) break;
+
+        var pattern = patterns[patternI % patterns.length];
+        var batch = [];
+        var li;
+        if (pattern === 'zigzag') {
+          // sweep left → right → left across several segments
+          for (li = 0; li < lanes.length; li++) {
+            batch.push({ seg: seg + li * 2, x: lanes[li], kind: li === 2 ? 'star' : 'coin' });
+          }
+          for (li = lanes.length - 2; li >= 0; li--) {
+            batch.push({ seg: seg + (lanes.length + (lanes.length - 1 - li)) * 2, x: lanes[li], kind: 'coin' });
+          }
+        } else if (pattern === 'diagonal') {
+          for (li = 0; li < 6; li++) {
+            batch.push({
+              seg: seg + li * 2,
+              x: lanes[li % lanes.length],
+              kind: (li % 3 === 0) ? 'star' : 'coin'
+            });
+          }
+        } else if (pattern === 'altClusters') {
+          // left cluster then right cluster
+          for (li = 0; li < 3; li++) {
+            batch.push({ seg: seg + li * 2, x: lanes[li], kind: 'coin' });
+          }
+          for (li = 0; li < 3; li++) {
+            batch.push({ seg: seg + 10 + li * 2, x: lanes[2 + li], kind: li === 1 ? 'star' : 'coin' });
+          }
+        } else if (pattern === 'wave') {
+          for (li = 0; li < 8; li++) {
+            var idx = Math.round(2 + 2 * Math.sin(li * 0.9));
+            idx = clamp(idx, 0, lanes.length - 1);
+            batch.push({ seg: seg + li * 2, x: lanes[idx], kind: (li === 3 || li === 7) ? 'star' : 'coin' });
+          }
+        } else {
+          // fan: centre then outward pairs
+          batch.push({ seg: seg, x: 0, kind: 'star' });
+          batch.push({ seg: seg + 3, x: lanes[1], kind: 'coin' });
+          batch.push({ seg: seg + 3, x: lanes[3], kind: 'coin' });
+          batch.push({ seg: seg + 6, x: lanes[0], kind: 'coin' });
+          batch.push({ seg: seg + 6, x: lanes[4], kind: 'coin' });
+          batch.push({ seg: seg + 9, x: lanes[2], kind: 'coin' });
+        }
+
+        var maxSeg = seg;
+        for (var b = 0; b < batch.length; b++) {
+          var item = batch[b];
+          if (item.seg >= this.segments.length - 20 || reserved[item.seg]) continue;
+          // balance: skip if this bucket already has too large a share
+          var bucket = this.laneBucket(item.x);
+          var totalSoFar = counts.left + counts.centre + counts.right;
+          if (totalSoFar > 12 && counts[bucket] / totalSoFar > 0.34) {
+            // nudge to an under-filled lane
+            var order = ['left', 'centre', 'right'].sort(function (a, c) {
+              return counts[a] - counts[c];
+            });
+            var prefer = order[0];
+            if (prefer === 'left') item.x = lanes[0 + (b % 2)];
+            else if (prefer === 'right') item.x = lanes[3 + (b % 2)];
+            else item.x = lanes[2];
+            bucket = this.laneBucket(item.x);
+          }
+          this.coins.push({
+            seg: item.seg,
+            z: item.seg * this.segmentLength,
+            x: item.x,
+            kind: item.kind,
+            taken: false
+          });
+          counts[bucket]++;
+          if (item.seg > maxSeg) maxSeg = item.seg;
+        }
+
+        patternI++;
+        stepInPattern++;
+        seg = maxSeg + spacing + 4;
+      }
+    },
+
+    placeObstacles: function (world, level, reserved) {
+      this.obstacles = [];
+      var wIdx = this.worldIndex(world);
+      // World 1 sparse; later worlds denser. Level also tightens spacing.
+      var spacing = Math.max(28, 100 - wIdx * 14 - level * 10);
+      var lanes = this.LANES;
+      var types;
+      if (world.id === 'jungle') types = ['puddle', 'cone'];
+      else if (world.id === 'desert') types = ['rock', 'cone'];
+      else if (world.id === 'space') types = ['rock', 'cone'];
+      else if (world.id === 'city') types = ['cone', 'puddle'];
+      else types = ['cone', 'puddle']; // sunny — friendly
+
+      var seg = 40 + (3 - level) * 8;
+      var flip = 0;
+      while (seg < this.segments.length - 40) {
+        while (reserved[seg]) seg++;
+        if (seg >= this.segments.length - 40) break;
+
+        var type = types[flip % types.length];
+        // Always leave a clear escape lane for kids
+        var layout = flip % 4;
+        var spots = [];
+        if (layout === 0) spots = [lanes[0]]; // block far left
+        else if (layout === 1) spots = [lanes[4]]; // block far right
+        else if (layout === 2) spots = [lanes[1], lanes[3]]; // leave centre open
+        else spots = [lanes[2]]; // block centre — steer around
+
+        // World 1 level 1: never block centre alone as first patterns; prefer sides
+        if (wIdx === 0 && level === 1 && layout === 3) spots = [lanes[0]];
+
+        for (var si = 0; si < spots.length; si++) {
+          this.obstacles.push({
+            seg: seg,
+            z: seg * this.segmentLength,
+            x: spots[si],
+            type: type,
+            hit: false
+          });
+          this.segments[seg].sprites.push({
+            type: type,
+            offset: spots[si],
+            color: type === 'cone' ? '#ff922b' : (type === 'puddle' ? '#4dabf7' : '#868e96')
+          });
+        }
+
+        flip++;
+        seg += spacing + (flip % 3) * 4;
       }
     },
 
@@ -1409,18 +1572,21 @@ input[type="text"]:focus { border-color: var(--btn); }
       this.level = level;
       this.autoDrive = !!autoDrive;
       this.drawDistance = Profiles.data.settings.qualityHigh ? 140 : 80;
-      this.buildTrack(world);
+      this.buildTrack(world, level);
       this.position = 0;
       this.speed = 0;
       this.playerX = 0;
       this.steer = 0;
       this.nextCheckpoint = 0;
       this.coinsCollected = 0;
+      this.starsCollected = 0;
       this.raceStars = 0;
       this.answersCorrect = 0;
       this.answersFirstTry = 0;
       this.answersTotal = 0;
       this.boostTimer = 0;
+      this.slowTimer = 0;
+      this.wobbleTimer = 0;
       this.waitingQuestion = false;
       this.paused = false;
       this.finished = false;
@@ -1455,6 +1621,31 @@ input[type="text"]:focus { border-color: var(--btn); }
       requestAnimationFrame(this.loop.bind(this));
     },
 
+    autoSteer: function () {
+      // Stay near the middle of the road; dodge obstacles; never chase collectibles.
+      var targetX = 0;
+      var playerSeg = Math.floor(this.position / this.segmentLength) % this.segments.length;
+      var avoid = 0;
+      for (var i = 0; i < this.obstacles.length; i++) {
+        var ob = this.obstacles[i];
+        var ahead = ob.seg - playerSeg;
+        if (ahead < 0) ahead += this.segments.length;
+        if (ahead > 0 && ahead < 35) {
+          var distX = ob.x - this.playerX;
+          if (Math.abs(distX) < 0.55) {
+            var urgency = (35 - ahead) / 35;
+            // Steer away from obstacle; prefer towards open centre when tied
+            var away = distX === 0 ? (ob.x >= 0 ? -1 : 1) : (distX > 0 ? -1 : 1);
+            avoid += away * urgency * 2.4;
+            // Bias slightly toward centre so we don't hug one edge forever
+            targetX = clamp(-ob.x * 0.35, -0.55, 0.55);
+          }
+        }
+      }
+      var centerPull = (targetX - this.playerX) * 1.6;
+      return clamp(centerPull + avoid, -1.15, 1.15);
+    },
+
     update: function (dt) {
       if (this.paused || this.waitingQuestion || this.finished) return;
 
@@ -1463,10 +1654,9 @@ input[type="text"]:focus { border-color: var(--btn); }
       if (this.rightHeld) steerInput += 1;
       if (this.steer) steerInput = clamp(steerInput + this.steer, -1, 1);
 
-      // auto-drive gently centres
       if (this.autoDrive) {
-        steerInput += (-this.playerX) * 1.8;
-        steerInput = clamp(steerInput, -1, 1);
+        // Manual input still allowed, but auto keeps car on road / clear of obstacles
+        steerInput = clamp(steerInput + this.autoSteer(), -1.2, 1.2);
       }
 
       var speedPct = this.speed / this.maxSpeed;
@@ -1476,12 +1666,15 @@ input[type="text"]:focus { border-color: var(--btn); }
       this.playerX = clamp(this.playerX, -1.6, 1.6);
 
       var target = this.maxSpeed * (this.boostTimer > 0 ? 1.25 : 0.92);
+      if (this.slowTimer > 0) target *= 0.42;
       if (Math.abs(this.playerX) > 1.05) target *= 0.55; // off road
       if (this.speed < target) this.speed += this.accel * dt;
       else this.speed -= this.accel * 0.8 * dt;
       this.speed = clamp(this.speed, 0, this.maxSpeed * 1.3);
 
       if (this.boostTimer > 0) this.boostTimer -= dt;
+      if (this.slowTimer > 0) this.slowTimer -= dt;
+      if (this.wobbleTimer > 0) this.wobbleTimer -= dt;
 
       var dx = dt * this.speed;
       this.position += dx;
@@ -1489,15 +1682,42 @@ input[type="text"]:focus { border-color: var(--btn); }
         this.position -= this.trackLength;
       }
 
-      // coins
       var playerSeg = Math.floor(this.position / this.segmentLength) % this.segments.length;
+
+      // collectibles — tight radius so lane choice matters
       for (var i = 0; i < this.coins.length; i++) {
         var coin = this.coins[i];
         if (coin.taken) continue;
-        if (Math.abs(coin.seg - playerSeg) <= 1 && Math.abs(coin.x - this.playerX) < 0.35) {
+        var segDist = Math.abs(coin.seg - playerSeg);
+        if (segDist > this.segments.length / 2) segDist = this.segments.length - segDist;
+        if (segDist <= 1 && Math.abs(coin.x - this.playerX) < this.PICKUP_RADIUS) {
           coin.taken = true;
-          this.coinsCollected++;
-          if (this.coinsCollected % 5 === 0) this.raceStars++;
+          if (coin.kind === 'star') {
+            this.starsCollected++;
+            this.raceStars += 1;
+            Profiles.addStars(1);
+          } else {
+            this.coinsCollected++;
+            // Milestone bonus stars for skilled collecting (manual steering pays off)
+            if (this.coinsCollected % 8 === 0) {
+              this.raceStars += 1;
+              Profiles.addStars(1);
+            }
+          }
+        }
+      }
+
+      // obstacles — brief slowdown + wobble only (never game over)
+      for (var o = 0; o < this.obstacles.length; o++) {
+        var ob = this.obstacles[o];
+        if (ob.hit) continue;
+        var oDist = Math.abs(ob.seg - playerSeg);
+        if (oDist > this.segments.length / 2) oDist = this.segments.length - oDist;
+        if (oDist <= 1 && Math.abs(ob.x - this.playerX) < this.OBSTACLE_HIT_RADIUS) {
+          ob.hit = true;
+          this.slowTimer = 0.85;
+          this.wobbleTimer = 0.9;
+          this.speed *= 0.55;
         }
       }
 
@@ -1505,7 +1725,6 @@ input[type="text"]:focus { border-color: var(--btn); }
       if (this.nextCheckpoint < this.checkpoints.length) {
         var cp = this.checkpoints[this.nextCheckpoint];
         var pz = this.position;
-        // detect crossing
         var prevZ = (pz - dx + this.trackLength) % this.trackLength;
         if (!cp.hit && crossed(prevZ, pz, cp.z, this.trackLength)) {
           cp.hit = true;
@@ -1568,7 +1787,8 @@ input[type="text"]:focus { border-color: var(--btn); }
     finish: function () {
       this.finished = true;
       this.speed = 0;
-      var bonus = Math.min(2, Math.floor(this.coinsCollected / 8));
+      // End bonus from coins + road stars collected (caps keep maths stars dominant)
+      var bonus = Math.min(3, Math.floor(this.coinsCollected / 10) + Math.min(1, this.starsCollected > 0 ? 1 : 0));
       this.raceStars += bonus;
       if (bonus) Profiles.addStars(bonus);
       Profiles.updateWorldProgress(this.world.id, this.level, this.raceStars);
@@ -1581,6 +1801,15 @@ input[type="text"]:focus { border-color: var(--btn); }
         world: this.world,
         level: this.level
       });
+    },
+
+    /** Sim helper: how many collectibles a parked car at fixedX would gather. */
+    countCollectiblesInLane: function (fixedX) {
+      var hit = 0;
+      for (var i = 0; i < this.coins.length; i++) {
+        if (Math.abs(this.coins[i].x - fixedX) < this.PICKUP_RADIUS) hit++;
+      }
+      return { hit: hit, total: this.coins.length };
     },
 
     project: function (p, cameraX, cameraY, cameraZ) {
@@ -1647,11 +1876,10 @@ input[type="text"]:focus { border-color: var(--btn); }
         var si = (baseSegment + m) % this.segments.length;
         var seg = this.segments[si];
         this.drawSprites(ctx, seg);
-        // coins on this segment
         for (var ci = 0; ci < this.coins.length; ci++) {
           var coin = this.coins[ci];
           if (coin.taken || coin.seg !== si) continue;
-          this.drawCoin(ctx, seg, coin.x);
+          this.drawCollectible(ctx, seg, coin);
         }
       }
 
@@ -1735,32 +1963,92 @@ input[type="text"]:focus { border-color: var(--btn); }
           ctx.beginPath();
           ctx.arc(x, y - size, size * 0.4, 0, Math.PI * 2);
           ctx.fill();
+        } else if (sp.type === 'cone') {
+          ctx.fillStyle = '#ff922b';
+          ctx.beginPath();
+          ctx.moveTo(x, y - size * 0.85);
+          ctx.lineTo(x + size * 0.28, y);
+          ctx.lineTo(x - size * 0.28, y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(x - size * 0.12, y - size * 0.45, size * 0.24, size * 0.1);
+        } else if (sp.type === 'puddle') {
+          ctx.fillStyle = 'rgba(77, 171, 247, 0.85)';
+          ctx.beginPath();
+          ctx.ellipse(x, y - size * 0.08, size * 0.45, size * 0.16, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#1c7ed6';
+          ctx.lineWidth = Math.max(1, size * 0.04);
+          ctx.stroke();
+        } else if (sp.type === 'rock') {
+          ctx.fillStyle = '#868e96';
+          ctx.beginPath();
+          ctx.moveTo(x - size * 0.3, y);
+          ctx.lineTo(x - size * 0.15, y - size * 0.45);
+          ctx.lineTo(x + size * 0.1, y - size * 0.55);
+          ctx.lineTo(x + size * 0.35, y - size * 0.2);
+          ctx.lineTo(x + size * 0.25, y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = '#adb5bd';
+          ctx.beginPath();
+          ctx.arc(x - size * 0.05, y - size * 0.28, size * 0.08, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
     },
 
-    drawCoin: function (ctx, segment, offset) {
+    drawCollectible: function (ctx, segment, coin) {
       if (segment.p1.camera.z <= this.cameraDepth) return;
       var scale = segment.p1.screen.scale;
-      var x = segment.p1.screen.x + scale * offset * this.roadWidth * this.width / 2;
+      var x = segment.p1.screen.x + scale * coin.x * this.roadWidth * this.width / 2;
       var y = segment.p1.screen.y;
       var r = Math.max(3, 500 * scale);
-      ctx.beginPath();
-      ctx.fillStyle = '#ffd43b';
-      ctx.arc(x, y - r, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#f08c00';
-      ctx.lineWidth = Math.max(1, r * 0.2);
-      ctx.stroke();
+      if (coin.kind === 'star') {
+        ctx.fillStyle = '#ffe066';
+        ctx.strokeStyle = '#f08c00';
+        ctx.lineWidth = Math.max(1, r * 0.15);
+        ctx.beginPath();
+        for (var i = 0; i < 5; i++) {
+          var ang = -Math.PI / 2 + i * (Math.PI * 2 / 5);
+          var ox = Math.cos(ang) * r * 1.2;
+          var oy = Math.sin(ang) * r * 1.2;
+          var ang2 = ang + Math.PI / 5;
+          var ix = Math.cos(ang2) * r * 0.5;
+          var iy = Math.sin(ang2) * r * 0.5;
+          if (i === 0) ctx.moveTo(x + ox, y - r + oy);
+          else ctx.lineTo(x + ox, y - r + oy);
+          ctx.lineTo(x + ix, y - r + iy);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.fillStyle = '#ffd43b';
+        ctx.arc(x, y - r, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#f08c00';
+        ctx.lineWidth = Math.max(1, r * 0.2);
+        ctx.stroke();
+      }
     },
 
     drawCar: function (ctx) {
       var w = this.width;
       var h = this.height;
-      var cx = w / 2 + this.playerX * w * 0.18;
+      var wobble = this.wobbleTimer > 0 ? Math.sin(this.wobbleTimer * 40) * 10 : 0;
+      var cx = w / 2 + this.playerX * w * 0.18 + wobble;
       var cy = h * 0.82;
       var bounce = Math.sin(this.position / 40) * 2;
       cy += bounce;
+      ctx.save();
+      if (this.wobbleTimer > 0) {
+        ctx.translate(cx, cy);
+        ctx.rotate(Math.sin(this.wobbleTimer * 28) * 0.12);
+        ctx.translate(-cx, -cy);
+      }
       // shadow
       ctx.fillStyle = 'rgba(0,0,0,0.25)';
       ctx.beginPath();
@@ -1786,6 +2074,7 @@ input[type="text"]:focus { border-color: var(--btn); }
       ctx.beginPath();
       ctx.arc(cx, cy - 4, 6, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
   };
 
