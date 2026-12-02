@@ -1580,8 +1580,12 @@ input[type="text"]:focus { border-color: var(--btn); }
     dpr: 1,
     position: 0,
     speed: 0,
-    maxSpeed: 3200,
-    accel: 2200,
+    // World units at the 400 km/h cap. Display: km/h = speed / maxSpeed * MAX_KMH.
+    // Kept near the old ~3200 feel so steering and hazards stay controllable for ages 7–10.
+    maxSpeed: 3600,
+    MAX_KMH: 400,
+    CRUISE_KMH: 320,
+    accel: 2400,
     playerX: 0,
     steer: 0,
     steerVel: 0,
@@ -1627,6 +1631,15 @@ input[type="text"]:focus { border-color: var(--btn); }
     particles: null,
     particleCount: 0,
     MAX_PARTICLES: 48,
+    smoke: null,
+    smokeCount: 0,
+    MAX_SMOKE: 28,
+    speedLines: null,
+    speedLineCount: 0,
+    MAX_SPEED_LINES: 36,
+    launchArmed: true,
+    launchSmokeTimer: 0,
+    reducedMotion: false,
     clouds: null,
     // Road lane offsets (playerX / collectible x). Pickup radius stays tight so lanes matter.
     LANES: [-0.75, -0.4, 0, 0.4, 0.75],
@@ -1636,17 +1649,43 @@ input[type="text"]:focus { border-color: var(--btn); }
     init: function () {
       this.canvas = el('race-canvas');
       this.ctx = this.canvas.getContext('2d');
+      this.reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      if (window.matchMedia) {
+        try {
+          window.matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', function (e) {
+            Race.reducedMotion = !!e.matches;
+          });
+        } catch (err) { /* older browsers */ }
+      }
       this.particles = [];
       for (var i = 0; i < this.MAX_PARTICLES; i++) {
         this.particles.push({ alive: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, color: '#fff', r: 3 });
       }
       this.particleCount = 0;
+      this.smoke = [];
+      for (var s = 0; s < this.MAX_SMOKE; s++) {
+        this.smoke.push({ alive: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, r: 8, alpha: 0.35 });
+      }
+      this.smokeCount = 0;
+      this.speedLines = [];
+      for (var l = 0; l < this.MAX_SPEED_LINES; l++) {
+        this.speedLines.push({ alive: false, x: 0, y: 0, len: 20, speed: 400, alpha: 0.3, side: -1 });
+      }
+      this.speedLineCount = 0;
       this.clouds = [];
       for (var c = 0; c < 6; c++) {
         this.clouds.push({ x: Math.random(), y: 0.08 + Math.random() * 0.22, s: 0.5 + Math.random() * 0.7, v: 0.01 + Math.random() * 0.02 });
       }
       this.bindControls();
       window.addEventListener('resize', function () { Race.resize(); });
+    },
+
+    getKmh: function () {
+      return (this.speed / this.maxSpeed) * this.MAX_KMH;
+    },
+
+    worldFromKmh: function (kmh) {
+      return (kmh / this.MAX_KMH) * this.maxSpeed;
     },
 
     spawnSparkles: function (sx, sy, n) {
@@ -1663,6 +1702,142 @@ input[type="text"]:focus { border-color: var(--btn); }
         p.r = 2 + Math.random() * 3;
         this.particleCount++;
         cap--;
+      }
+    },
+
+    spawnSmokePuff: function (wheelSide) {
+      if (this.reducedMotion && this.smokeCount >= 4) return;
+      var high = Profiles.data.settings.qualityHigh !== false;
+      var capAlive = this.reducedMotion ? 6 : (high ? this.MAX_SMOKE : 12);
+      if (this.smokeCount >= capAlive) return;
+      var carX = this.width / 2 + this.playerX * this.width * 0.18;
+      var carY = this.height * 0.82;
+      for (var i = 0; i < this.smoke.length; i++) {
+        var p = this.smoke[i];
+        if (p.alive) continue;
+        p.alive = true;
+        p.x = carX + wheelSide * 28 + (Math.random() - 0.5) * 6;
+        p.y = carY + 14 + (Math.random() - 0.5) * 4;
+        p.vx = (Math.random() - 0.5) * 30;
+        p.vy = 40 + Math.random() * 70; // drift "backwards" (down the screen behind the car)
+        p.maxLife = this.reducedMotion ? 0.55 : (0.9 + Math.random() * 0.7);
+        p.life = p.maxLife;
+        p.r = 6 + Math.random() * 6;
+        p.alpha = this.reducedMotion ? 0.2 : (0.28 + Math.random() * 0.18);
+        this.smokeCount++;
+        return;
+      }
+    },
+
+    updateSmoke: function (dt, kmh) {
+      // Launch tyre smoke while pulling away from a stop, until ~60 km/h or timer ends
+      if (kmh < 8) {
+        this.launchArmed = true;
+      }
+      if (this.launchArmed && kmh > 5 && kmh < 60 && this.speed > 0) {
+        if (this.launchSmokeTimer <= 0) this.launchSmokeTimer = this.reducedMotion ? 0.7 : 1.6;
+      }
+      if (this.launchSmokeTimer > 0) {
+        this.launchSmokeTimer -= dt;
+        if (kmh < 60) {
+          var rate = this.reducedMotion ? 0.12 : (Profiles.data.settings.qualityHigh ? 0.045 : 0.08);
+          this._smokeAcc = (this._smokeAcc || 0) + dt;
+          while (this._smokeAcc >= rate) {
+            this._smokeAcc -= rate;
+            this.spawnSmokePuff(-1);
+            this.spawnSmokePuff(1);
+          }
+        } else {
+          this.launchSmokeTimer = 0;
+          this.launchArmed = false;
+          this._smokeAcc = 0;
+        }
+        if (this.launchSmokeTimer <= 0) {
+          this.launchArmed = false;
+          this._smokeAcc = 0;
+        }
+      }
+
+      if (!this.smokeCount) return;
+      for (var i = 0; i < this.smoke.length; i++) {
+        var p = this.smoke[i];
+        if (!p.alive) continue;
+        p.life -= dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.r += 18 * dt; // expand
+        p.vy += 10 * dt;
+        if (p.life <= 0) {
+          p.alive = false;
+          this.smokeCount--;
+        }
+      }
+    },
+
+    updateSpeedLines: function (dt, kmh) {
+      var high = Profiles.data.settings.qualityHigh !== false;
+      var t = clamp((kmh - 250) / (this.MAX_KMH - 250), 0, 1); // 0 at 250 → 1 at 400
+      var wantAlive = 0;
+      if (t > 0.02) {
+        if (this.reducedMotion) wantAlive = t > 0.4 ? 4 : 2; // sparse / nearly static
+        else wantAlive = Math.floor((high ? 8 : 4) + t * (high ? 22 : 10));
+      }
+
+      // spawn toward target count
+      var carX = this.width / 2 + this.playerX * this.width * 0.18;
+      var carY = this.height * 0.78;
+      while (this.speedLineCount < wantAlive) {
+        var spawned = false;
+        for (var i = 0; i < this.speedLines.length; i++) {
+          var ln = this.speedLines[i];
+          if (ln.alive) continue;
+          ln.alive = true;
+          ln.side = Math.random() < 0.5 ? -1 : 1;
+          ln.x = carX + ln.side * (36 + Math.random() * (50 + t * 40));
+          ln.y = carY - 20 - Math.random() * (this.height * 0.45);
+          ln.len = this.reducedMotion ? 10 : (14 + t * 42 + Math.random() * 12);
+          ln.speed = this.reducedMotion ? 60 : (280 + t * 520);
+          ln.alpha = 0.12 + t * 0.28;
+          this.speedLineCount++;
+          spawned = true;
+          break;
+        }
+        if (!spawned) break;
+      }
+
+      // cull extras when slowing
+      if (this.speedLineCount > wantAlive) {
+        for (var c = 0; c < this.speedLines.length && this.speedLineCount > wantAlive; c++) {
+          if (this.speedLines[c].alive) {
+            this.speedLines[c].alive = false;
+            this.speedLineCount--;
+          }
+        }
+      }
+
+      if (!this.speedLineCount) return;
+      for (var j = 0; j < this.speedLines.length; j++) {
+        var line = this.speedLines[j];
+        if (!line.alive) continue;
+        if (this.reducedMotion) {
+          // almost static shimmer — tiny drift only
+          line.y += 30 * dt;
+        } else {
+          line.y += line.speed * dt;
+        }
+        // recycle above car zone when past bumper
+        if (line.y > carY + 30 || t < 0.02) {
+          if (t < 0.02) {
+            line.alive = false;
+            this.speedLineCount--;
+          } else {
+            line.y = carY - 20 - Math.random() * (this.height * 0.45);
+            line.x = carX + line.side * (36 + Math.random() * (50 + t * 40));
+            line.len = this.reducedMotion ? 10 : (14 + t * 42 + Math.random() * 12);
+            line.speed = this.reducedMotion ? 60 : (280 + t * 520);
+            line.alpha = 0.12 + t * 0.28;
+          }
+        }
       }
     },
 
@@ -1817,7 +1992,9 @@ input[type="text"]:focus { border-color: var(--btn); }
     placeCollectibles: function (world, level, reserved) {
       var lanes = this.LANES;
       var wIdx = this.worldIndex(world);
-      var spacing = Math.max(6, 14 - wIdx - Math.floor(level / 2));
+      // Slightly wider gaps as world top-speed rises so reaction time stays fair
+      var speedFactor = this.maxSpeed / 3200;
+      var spacing = Math.max(6, Math.round((14 - wIdx - Math.floor(level / 2)) * speedFactor));
       this.coins = [];
       var patterns = ['zigzag', 'diagonal', 'altClusters', 'wave', 'fan'];
       var seg = 24;
@@ -1911,8 +2088,9 @@ input[type="text"]:focus { border-color: var(--btn); }
       this.obstacles = [];
       var wIdx = this.worldIndex(world);
       // World 1 still the sparsest; later worlds/levels pack hazards closer.
-      // Keep gaps kid-fair: never block the whole road; spacing stays >= 26.
-      var spacing = Math.max(26, 56 - wIdx * 6 - level * 5);
+      // Scale with top speed so higher km/h still leaves reaction time.
+      var speedFactor = this.maxSpeed / 3200;
+      var spacing = Math.max(28, Math.round((56 - wIdx * 6 - level * 5) * speedFactor));
       var lanes = this.LANES;
       var types;
       if (world.id === 'jungle') types = ['puddle', 'cone'];
@@ -1997,6 +2175,13 @@ input[type="text"]:focus { border-color: var(--btn); }
       this.rightHeld = false;
       for (var i = 0; i < this.particles.length; i++) this.particles[i].alive = false;
       this.particleCount = 0;
+      for (var s = 0; s < this.smoke.length; s++) this.smoke[s].alive = false;
+      this.smokeCount = 0;
+      for (var l = 0; l < this.speedLines.length; l++) this.speedLines[l].alive = false;
+      this.speedLineCount = 0;
+      this.launchArmed = true;
+      this.launchSmokeTimer = 0;
+      this._smokeAcc = 0;
       this.resize();
       UI.updateHud();
       UI.showOrientHintIfNeeded();
@@ -2074,17 +2259,28 @@ input[type="text"]:focus { border-color: var(--btn); }
       // keep mostly on road
       this.playerX = clamp(this.playerX, -1.6, 1.6);
 
-      var target = this.maxSpeed * (this.boostTimer > 0 ? 1.25 : 0.92);
+      // Eased accel curve: snappy wheelspin off the line, softer as we near target.
+      // Cruise ~320 km/h; boost may briefly reach the 400 km/h cap.
+      var cruiseWorld = this.worldFromKmh(this.CRUISE_KMH);
+      var target = this.boostTimer > 0 ? this.maxSpeed : cruiseWorld;
       if (this.slowTimer > 0) target *= 0.42;
       if (Math.abs(this.playerX) > 1.05) target *= 0.55; // off road
-      if (this.speed < target) this.speed += this.accel * dt;
-      else this.speed -= this.accel * 0.8 * dt;
-      this.speed = clamp(this.speed, 0, this.maxSpeed * 1.3);
+      var diff = target - this.speed;
+      var approach = target > 1 ? clamp(this.speed / target, 0, 1) : 0;
+      var ease = 0.55 + 0.45 * (1 - approach); // stronger pull when slow
+      var rate = this.accel * ease * (diff >= 0 ? 1 : 0.85);
+      if (Math.abs(diff) < rate * dt) this.speed = target;
+      else this.speed += (diff > 0 ? 1 : -1) * rate * dt;
+      this.speed = clamp(this.speed, 0, this.maxSpeed);
 
       if (this.boostTimer > 0) this.boostTimer -= dt;
       if (this.slowTimer > 0) this.slowTimer -= dt;
       if (this.wobbleTimer > 0) this.wobbleTimer -= dt;
       if (this.shakeTimer > 0) this.shakeTimer -= dt;
+
+      var kmh = this.getKmh();
+      this.updateSmoke(dt, kmh);
+      this.updateSpeedLines(dt, kmh);
 
       var dx = dt * this.speed;
       this.position += dx;
@@ -2164,7 +2360,9 @@ input[type="text"]:focus { border-color: var(--btn); }
 
     openCheckpoint: function () {
       this.waitingQuestion = true;
-      this.speed = Math.min(this.speed, 200);
+      this.speed = Math.min(this.speed, this.worldFromKmh(18));
+      this.launchArmed = true;
+      this.launchSmokeTimer = 0;
       this.firstTryThisQ = true;
       AudioFX.stopEngine();
       AudioFX.checkpoint();
@@ -2373,9 +2571,37 @@ input[type="text"]:focus { border-color: var(--btn); }
         }
       }
 
+      // High-speed lines (above 250 km/h) — behind/beside car, drawn under the car body
+      if (this.speedLineCount) {
+        ctx.lineCap = 'round';
+        for (var sli = 0; sli < this.speedLines.length; sli++) {
+          var sline = this.speedLines[sli];
+          if (!sline.alive) continue;
+          ctx.strokeStyle = 'rgba(255,255,255,' + sline.alpha + ')';
+          ctx.lineWidth = 1.5 + sline.len * 0.02;
+          ctx.beginPath();
+          ctx.moveTo(sline.x, sline.y);
+          ctx.lineTo(sline.x, sline.y + sline.len);
+          ctx.stroke();
+        }
+      }
+
+      // Launch tyre smoke (behind wheels)
+      if (this.smokeCount) {
+        for (var sm = 0; sm < this.smoke.length; sm++) {
+          var puff = this.smoke[sm];
+          if (!puff.alive) continue;
+          var a = puff.alpha * clamp(puff.life / puff.maxLife, 0, 1);
+          ctx.fillStyle = 'rgba(120,124,130,' + a + ')';
+          ctx.beginPath();
+          ctx.arc(puff.x, puff.y, puff.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       this.drawCar(ctx);
 
-      // particles
+      // sparkle particles (pickups)
       for (var pi = 0; pi < this.particles.length; pi++) {
         var part = this.particles[pi];
         if (!part.alive) continue;
@@ -2387,19 +2613,8 @@ input[type="text"]:focus { border-color: var(--btn); }
         ctx.globalAlpha = 1;
       }
 
-      // boost speed lines
       if (this.boostTimer > 0) {
-        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-        ctx.lineWidth = 2;
-        for (var sl = 0; sl < 10; sl++) {
-          var lx = (sl / 10) * w;
-          var ly = h * 0.35 + (sl % 3) * 40;
-          ctx.beginPath();
-          ctx.moveTo(lx, ly);
-          ctx.lineTo(lx, ly + 28 + (sl % 4) * 8);
-          ctx.stroke();
-        }
-        ctx.fillStyle = 'rgba(255, 215, 0, 0.12)';
+        ctx.fillStyle = 'rgba(255, 215, 0, 0.10)';
         ctx.fillRect(0, 0, w, h);
       }
       ctx.restore();
@@ -3049,7 +3264,7 @@ input[type="text"]:focus { border-color: var(--btn); }
       var shownCp = Race.waitingQuestion ? Math.min(CHECKPOINTS, Race.nextCheckpoint + 1) : Race.nextCheckpoint;
       setText(el('hud-progress'), 'Checkpoint ' + shownCp + ' of ' + CHECKPOINTS);
       setText(el('hud-stars'), '★ ' + Race.raceStars);
-      setText(el('hud-speed'), Math.round(Race.speed / 20) + ' km/h');
+      setText(el('hud-speed'), Math.round(Race.getKmh()) + ' km/h');
       var pct = (Race.nextCheckpoint / CHECKPOINTS) * 100;
       if (Race.waitingQuestion) pct = ((Race.nextCheckpoint + 0.5) / CHECKPOINTS) * 100;
       el('hud-bar').style.width = pct + '%';
