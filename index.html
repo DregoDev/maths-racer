@@ -2109,7 +2109,8 @@ input[type="text"]:focus { border-color: var(--btn); }
     },
 
     updateHud: function () {
-      setText(el('hud-progress'), 'Checkpoint ' + Race.nextCheckpoint + '/' + CHECKPOINTS);
+      var shownCp = Race.waitingQuestion ? Math.min(CHECKPOINTS, Race.nextCheckpoint + 1) : Race.nextCheckpoint;
+      setText(el('hud-progress'), 'Checkpoint ' + shownCp + '/' + CHECKPOINTS);
       setText(el('hud-stars'), '★ ' + Race.raceStars);
       setText(el('hud-speed'), Math.round(Race.speed / 20) + ' km/h');
     },
