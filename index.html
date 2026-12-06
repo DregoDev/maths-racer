@@ -2678,7 +2678,11 @@
       let rafId = null;
       let lastTimestamp = 0;
       let accumulator = 0;
+      let settleFrames = 0;
       const FIXED_DT = 1 / 60;
+      // Flat, straight run-up after start and each checkpoint (~6000 world units / few hundred metres of feel)
+      const FLAT_RUNUP_SEGMENTS = 30;
+      const TERRAIN_EASE_SEGMENTS = 16;
 
       let worldCfg = QuestionEngine.WORLDS[0];
       let levelCfg = QuestionEngine.WORLDS[0].levels[0];
@@ -2729,6 +2733,43 @@
         for (let i = 0; i < MAX_SPARKLES; i++) sparklePool[i].active = false;
       }
 
+      function smoothstep01(t) {
+        const x = Math.max(0, Math.min(1, t));
+        return x * x * (3 - 2 * x);
+      }
+
+      // 0 = flat/straight run-up, 1 = full hills/curves.
+      // Eases down before each checkpoint, stays flat for the post-gate launch, then eases back up.
+      function terrainBlendAt(segIndex) {
+        function blendFromDist(dist) {
+          if (dist < FLAT_RUNUP_SEGMENTS) return 0;
+          if (dist < FLAT_RUNUP_SEGMENTS + TERRAIN_EASE_SEGMENTS) {
+            return smoothstep01((dist - FLAT_RUNUP_SEGMENTS) / TERRAIN_EASE_SEGMENTS);
+          }
+          return 1;
+        }
+
+        let blend = blendFromDist(segIndex);
+        for (let c = 1; c <= TOTAL_CHECKPOINTS; c++) {
+          const cpSeg = c * CHECKPOINT_INTERVAL_SEGMENTS;
+          // Ease down into the checkpoint so height/curve never snap to the flat pad
+          const approachStart = cpSeg - TERRAIN_EASE_SEGMENTS;
+          if (segIndex >= approachStart && segIndex < cpSeg) {
+            const t = (cpSeg - segIndex) / TERRAIN_EASE_SEGMENTS;
+            blend = Math.min(blend, smoothstep01(t));
+          }
+          if (segIndex >= cpSeg) {
+            blend = Math.min(blend, blendFromDist(segIndex - cpSeg));
+          }
+        }
+        // Soften the final stretch so the last hills ease out instead of cutting off
+        const endEaseStart = Math.max(0, totalSegments - (FLAT_RUNUP_SEGMENTS + TERRAIN_EASE_SEGMENTS));
+        if (segIndex >= endEaseStart) {
+          blend = Math.min(blend, blendFromDist(totalSegments - segIndex));
+        }
+        return blend;
+      }
+
       function buildTrack(wIdx, lIdx) {
         segments = [];
         totalSegments = CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS + 25;
@@ -2736,15 +2777,25 @@
 
         const difficulty = wIdx * 3 + lIdx;
 
+        // Continuous vertex heights (length totalSegments+1) so p2 of i always matches p1 of i+1
+        const heights = new Array(totalSegments + 1);
+        const curves = new Array(totalSegments);
+        for (let i = 0; i <= totalSegments; i++) {
+          const blend = terrainBlendAt(i);
+          const rawHill =
+            Math.sin(i * 0.05) * 420 +
+            Math.sin(i * 0.023) * 160 +
+            Math.cos(i * 0.011) * 70;
+          heights[i] = rawHill * blend;
+        }
         for (let i = 0; i < totalSegments; i++) {
-          // Gentle curves and hills
-          let curve = 0;
-          if (i > 20 && i < totalSegments - 15) {
-            const wave = Math.sin(i * 0.045) * 1.4 + Math.cos(i * 0.021) * 0.9;
-            curve = Math.abs(wave) > 0.65 ? wave * 0.65 : 0;
-          }
-          const hillY = i > 15 ? Math.sin(i * 0.05) * 420 : 0;
+          const blend = terrainBlendAt(i);
+          const rawCurve = Math.sin(i * 0.045) * 1.15 + Math.cos(i * 0.021) * 0.75;
+          // Soft continuous curve (no hard |wave| threshold that snaps mid-segment)
+          curves[i] = rawCurve * 0.55 * blend;
+        }
 
+        for (let i = 0; i < totalSegments; i++) {
           const isCheckpoint =
             i > 0 &&
             i <= CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS &&
@@ -2754,9 +2805,9 @@
 
           segments.push({
             index: i,
-            p1: { world: { y: hillY, z: i * SEGMENT_LENGTH }, screen: { x: 0, y: 0, w: 0, scale: 0 } },
-            p2: { world: { y: Math.sin((i + 1) * 0.05) * 420, z: (i + 1) * SEGMENT_LENGTH }, screen: { x: 0, y: 0, w: 0, scale: 0 } },
-            curve,
+            p1: { world: { y: heights[i], z: i * SEGMENT_LENGTH }, screen: { x: 0, y: 0, w: 0, scale: 0 } },
+            p2: { world: { y: heights[i + 1], z: (i + 1) * SEGMENT_LENGTH }, screen: { x: 0, y: 0, w: 0, scale: 0 } },
+            curve: curves[i],
             isCheckpoint,
             cpIndex,
             cpTriggered: false,
@@ -2770,8 +2821,9 @@
         // Distribute stars across ALL lanes (-0.72 to +0.72) in changing patterns so one parked lane cannot vacuum
         const lanes = [-0.7, -0.35, 0, 0.35, 0.7];
         let patternCursor = 0;
-        for (let i = 14; i < totalSegments - 12; i += 5) {
-          // Keep buffer clear right around checkpoints
+        for (let i = FLAT_RUNUP_SEGMENTS + 4; i < totalSegments - 12; i += 5) {
+          // Keep buffer clear on flat run-ups and right around checkpoints
+          if (terrainBlendAt(i) < 0.2) continue;
           if (i % CHECKPOINT_INTERVAL_SEGMENTS < 6 || i % CHECKPOINT_INTERVAL_SEGMENTS > CHECKPOINT_INTERVAL_SEGMENTS - 6) {
             continue;
           }
@@ -2796,7 +2848,8 @@
         // Friendly obstacles (cones, puddles, rocks) with guaranteed escape lane
         const obstacleStep = Math.max(13, 28 - difficulty);
         const obsTypes = ["cone", "puddle", "rock"];
-        for (let i = 24; i < totalSegments - 16; i += obstacleStep) {
+        for (let i = FLAT_RUNUP_SEGMENTS + TERRAIN_EASE_SEGMENTS; i < totalSegments - 16; i += obstacleStep) {
+          if (terrainBlendAt(i) < 0.45) continue;
           if (i % CHECKPOINT_INTERVAL_SEGMENTS < 10 || i % CHECKPOINT_INTERVAL_SEGMENTS > CHECKPOINT_INTERVAL_SEGMENTS - 10) {
             continue;
           }
@@ -3038,9 +3091,10 @@
       function projectPoint(worldX, worldY, worldZ, camX, camY, camZ) {
         const dz = Math.max(1, worldZ - camZ);
         const scale = CAMERA_DEPTH / dz;
-        const screenX = Math.round((viewW / 2) + (scale * (worldX - camX) * viewW / 2));
-        const screenY = Math.round((viewH / 2) - (scale * (worldY - camY) * viewH / 2));
-        const screenW = Math.round(scale * ROAD_HALF_WIDTH * viewW / 2);
+        // Keep sub-pixel precision: Math.round near the camera caused horizon/road jitter
+        const screenX = (viewW / 2) + (scale * (worldX - camX) * viewW / 2);
+        const screenY = (viewH / 2) - (scale * (worldY - camY) * viewH / 2);
+        const screenW = scale * ROAD_HALF_WIDTH * viewW / 2;
         return { x: screenX, y: screenY, w: screenW, scale };
       }
 
@@ -3437,14 +3491,36 @@
 
       function loop(timestamp) {
         if (!running) return;
-        if (!lastTimestamp) lastTimestamp = timestamp;
-        const frameDt = Math.min(0.05, (timestamp - lastTimestamp) / 1000);
-        lastTimestamp = timestamp;
+        if (!lastTimestamp) {
+          // Discard the first sample so a long gap after start/resume cannot spike dt
+          lastTimestamp = timestamp;
+          settleFrames = Math.max(settleFrames, 2);
+          render();
+          rafId = window.requestAnimationFrame(loop);
+          return;
+        }
 
-        accumulator += frameDt;
-        while (accumulator >= FIXED_DT) {
-          update(FIXED_DT);
-          accumulator -= FIXED_DT;
+        let frameDt = (timestamp - lastTimestamp) / 1000;
+        lastTimestamp = timestamp;
+        if (settleFrames > 0) {
+          settleFrames -= 1;
+          frameDt = Math.min(FIXED_DT, frameDt);
+        } else {
+          frameDt = Math.min(0.05, frameDt);
+        }
+
+        if (!paused) {
+          accumulator += frameDt;
+          // Cap catch-up so a tab-switch cannot dump many physics steps at once
+          let steps = 0;
+          while (accumulator >= FIXED_DT && steps < 5) {
+            update(FIXED_DT);
+            accumulator -= FIXED_DT;
+            steps += 1;
+          }
+          if (accumulator >= FIXED_DT) accumulator = 0;
+        } else {
+          accumulator = 0;
         }
 
         render();
@@ -3531,6 +3607,11 @@
               speedKmh = 0;
               launchTimer = 1.6;
               boostTimer = 2.6;
+              shakeIntensity = 0;
+              wobbleTimer = 0;
+              lastTimestamp = 0;
+              accumulator = 0;
+              settleFrames = 4;
               paused = false;
               updateHUD();
             }
@@ -3613,6 +3694,8 @@
         running = true;
         lastTimestamp = 0;
         accumulator = 0;
+        settleFrames = 4;
+        shakeIntensity = 0;
 
         document.body.classList.add("racing-lock");
         resizeCanvas();
@@ -3627,12 +3710,17 @@
         paused = true;
         steerLeftHeld = false;
         steerRightHeld = false;
+        accumulator = 0;
       }
 
       function resume() {
         if (!running) return;
         paused = false;
         lastTimestamp = 0;
+        accumulator = 0;
+        settleFrames = 4;
+        // Never carry leftover shake into a resume
+        if (wobbleTimer <= 0) shakeIntensity = 0;
       }
 
       function stop() {
