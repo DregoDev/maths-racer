@@ -24,7 +24,13 @@ Works offline once loaded. No accounts, no cookies, no analytics, and no network
 
 ### Quality
 
-**High quality** draws farther along the track and allows more particles. Switch to **Low** on slower phones for a smoother frame rate.
+The Quality toggle cycles **Auto / High / Low** (default Auto).
+
+- **Auto** starts on High and steps down to Medium then Low if frame time stays high (and steps back up when the device keeps up).
+- **High** keeps the full draw distance, particles, and detail (same look as before on capable devices).
+- **Low** caps canvas pixels, shortens draw distance, and drops expensive blur/hills for tablets and low-end devices.
+
+Saves still write the legacy `highQuality` flag (`false` only when Quality is Low) so older backups keep working.
 
 ## Worlds and unlocks (CAPS Grades 1-5)
 
