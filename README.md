@@ -13,7 +13,7 @@ Works offline once loaded. No accounts, no cookies, no analytics, and no network
 3. Choose a world. Worlds unlock with stars (see below).
 4. Pick a level (1-3). Turn on **Auto-drive** if you want the car to stay on the road while you focus on the maths.
 5. Tap **Start Race**. Steer with the big LEFT / RIGHT buttons (or swipe / arrow keys / A D on desktop). Collect stars across different lanes and steer around friendly cones, puddles, and rocks (hits only slow you briefly).
-6. Drive through **5 checkpoint gates**. Each one pauses the race for one question with four big answers. Wrong answers show a gentle teaching explanation, then you try again. There is no game over for maths mistakes.
+6. Drive through **5 checkpoint gates**, with about **15 seconds** of cruising between questions. Each gate pauses the race for one question with four big answers. Wrong answers show a gentle teaching explanation, then you try again. There is no game over for maths mistakes.
 7. After the race, see your 1-3 star rating, accuracy, streak, and total stars. Retry, go to the next level, or return to Worlds.
 
 ### Speech, sound, and haptics

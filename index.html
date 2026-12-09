@@ -21,7 +21,6 @@
       --accent-blue-dark: #0284c7;
       --accent-red: #f87171;
       --accent-red-dark: #b91c1c;
-      --accent-purple: #c084fc;
       --radius-lg: 20px;
       --radius-md: 14px;
       --radius-sm: 10px;
@@ -1076,7 +1075,7 @@
               aria-label="New racer nickname"
               required
             />
-            <button type="submit" class="btn btn-green" id="btn-create-racer">Create Racer</button>
+            <button type="submit" class="btn btn-green">Create Racer</button>
           </form>
           <div id="profile-list" class="profile-list" role="list"></div>
         </div>
@@ -1422,10 +1421,8 @@
     const Storage = (() => {
       const STORAGE_KEY = "maths_racer_v1";
       let memoryFallback = null;
-      let storageAvailable = true;
 
       function notifyUnavailable(msg) {
-        storageAvailable = false;
         const banner = document.getElementById("storage-banner");
         if (banner) {
           banner.textContent = msg;
@@ -1514,8 +1511,6 @@
       }
 
       return {
-        STORAGE_KEY,
-        isAvailable: () => storageAvailable,
         loadRaw,
         saveRaw
       };
@@ -2683,8 +2678,7 @@
         checkpointGate,
         correctAnswer,
         wrongAnswer,
-        victoryFanfare,
-        vibrate
+        victoryFanfare
       };
     })();
 
@@ -2702,7 +2696,12 @@
       const MAX_SPEED_KMH = 400;
       const CRUISE_SPEED_KMH = 320;
       const TOTAL_CHECKPOINTS = 5;
-      const CHECKPOINT_INTERVAL_SEGMENTS = 95;
+      // Single source of truth for gate spacing. Calibrated at 320 km/h cruise:
+      // worldSpeed = (320/400)*5800 = 4640 u/s → 23.2 seg/s; 15s cruise ≈ 348 segs
+      // plus ~26 segs of launch accel from 0 after each gate → 380. Measured ~17.3s
+      // wall-clock drive per leg (~15s at cruise). Everything else derives from this.
+      const CHECKPOINT_INTERVAL_SEGMENTS = 380;
+      const TRACK_TAIL_SEGMENTS = 25; // short finish pad after the last gate
       // Per-tier pixel budgets: High stays sharp on tablets; Medium/Low tighten fill rate.
       const TIER = {
         high: { id: "high", drawDist: 115, minCssScale: 1.0, maxPixels: 2800000, smoke: 48, lines: 40, sparkles: 10, props: true, hills: true, groundStride: 1, lite: false },
@@ -2750,7 +2749,6 @@
 
       let segments = [];
       let totalSegments = 0;
-      let trackLength = 0;
 
       // Race runtime state
       let running = false;
@@ -3100,8 +3098,7 @@
 
       function buildTrack(wIdx, lIdx) {
         segments = [];
-        totalSegments = CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS + 25;
-        trackLength = totalSegments * SEGMENT_LENGTH;
+        totalSegments = CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS + TRACK_TAIL_SEGMENTS;
 
         const difficulty = wIdx * 3 + lIdx;
 
@@ -4173,7 +4170,6 @@
         stop,
         setSteer,
         toggleAutoDrive,
-        isAutoDrive: () => autoDrive,
         syncTierFromSettings,
         getPerfSnapshot: DEBUG_PERF ? getPerfSnapshot : undefined,
         handleQuestionAnswer,
