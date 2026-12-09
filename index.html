@@ -2696,11 +2696,10 @@
       const MAX_SPEED_KMH = 400;
       const CRUISE_SPEED_KMH = 320;
       const TOTAL_CHECKPOINTS = 5;
-      // Single source of truth for gate spacing. Calibrated at 320 km/h cruise:
-      // worldSpeed = (320/400)*5800 = 4640 u/s → 23.2 seg/s; 15s cruise ≈ 348 segs
-      // plus ~26 segs of launch accel from 0 after each gate → 380. Measured ~17.3s
-      // wall-clock drive per leg (~15s at cruise). Everything else derives from this.
-      const CHECKPOINT_INTERVAL_SEGMENTS = 380;
+      // Single source of truth for gate spacing. Calibrated so typical play
+      // (incl. launch from 0 after start/gate) yields ~15 s driving between
+      // checkpoints and ~15–16 s to the first gate. Everything else derives from this.
+      const CHECKPOINT_INTERVAL_SEGMENTS = 325;
       const TRACK_TAIL_SEGMENTS = 25; // short finish pad after the last gate
       // Per-tier pixel budgets: High stays sharp on tablets; Medium/Low tighten fill rate.
       const TIER = {
@@ -2803,13 +2802,19 @@
       let lastResizeCssW = 0;
       let lastResizeCssH = 0;
       let lastResizeTierId = "";
-      let frameWorkBuf = new Float64Array(90);
+      // Painted-frame interval buffer (ms between real paints — includes raster/GPU cost)
+      let frameGapBuf = new Float64Array(90);
       let medianScratch = new Float64Array(90);
-      let frameWorkCount = 0;
-      let frameWorkIdx = 0;
+      let frameGapCount = 0;
+      let frameGapIdx = 0;
+      let lastPaintTs = 0;
       let badFrameAccum = 0;
       let goodFrameAccum = 0;
       let tierCooldown = 0;
+      // After a step-up: watch real gaps; revert + lock if the higher tier is too heavy
+      let probation = null; // { prevId, baselineMed, ignoreSec, watchSec, elapsed }
+      let stepUpLockSec = 0; // remaining lock against retrying a failed step-up
+      let stepUpLockTierId = null;
       let pendingTierResize = false;
       let hudLastTs = 0;
       let hudCache = { stars: -1, cp: "", pct: -1, speed: -1, combo: -1 };
@@ -2834,13 +2839,15 @@
         } catch (err) { /* ignore */ }
       }
 
-      function applyTier(tier) {
+      function applyTier(tier, opts) {
+        const persist = !opts || opts.persist !== false;
         const changed = !qualityTier || qualityTier.id !== tier.id;
         qualityTier = tier;
         document.body.classList.toggle("perf-lite", !!tier.lite);
         document.body.dataset.qualityTier = tier.id;
         document.body.dataset.qualityMode = qualityMode();
-        if (qualityMode() === "auto") persistAutoTier(tier.id);
+        // Only persist settled Auto tiers (skip while a step-up is on probation)
+        if (persist && qualityMode() === "auto") persistAutoTier(tier.id);
         if (changed && running) {
           // Defer resize to the start of the next paint so we never clear mid-frame
           pendingTierResize = true;
@@ -2875,11 +2882,15 @@
       }
 
       function resetAdaptive() {
-        frameWorkCount = 0;
-        frameWorkIdx = 0;
+        frameGapCount = 0;
+        frameGapIdx = 0;
+        lastPaintTs = 0;
         badFrameAccum = 0;
         goodFrameAccum = 0;
         tierCooldown = 1.2;
+        probation = null;
+        // Keep any active step-up lock across races so a failed High does not
+        // immediately get retried on the next start.
         const locked = lockedTierFromMode();
         // Auto resumes at the last settled tier (Medium default) so weak devices
         // do not spend the opening stretch stuck on High.
@@ -2887,10 +2898,10 @@
         pendingTierResize = false;
       }
 
-      function medianWorkMs() {
-        const n = frameWorkCount;
-        if (n <= 0) return 8;
-        for (let i = 0; i < n; i++) medianScratch[i] = frameWorkBuf[i];
+      function medianGapMs() {
+        const n = frameGapCount;
+        if (n <= 0) return 16.7;
+        for (let i = 0; i < n; i++) medianScratch[i] = frameGapBuf[i];
         // In-place insertion sort into fixed scratch (no per-sample allocations)
         for (let i = 1; i < n; i++) {
           const v = medianScratch[i];
@@ -2904,50 +2915,139 @@
         return medianScratch[(n - 1) >> 1];
       }
 
-      function noteRenderSample(renderWorkMs, wallDtSec) {
-        // Track GPU/CPU work per painted frame (not paced inter-frame gaps).
-        // At 60 Hz, gaps sit near 16 ms even when the device is comfortable, so
-        // step-up/step-down must use frame-budget headroom from work time.
-        if (paused || settleFrames > 0) return;
-        frameWorkBuf[frameWorkIdx % frameWorkBuf.length] = renderWorkMs;
-        frameWorkIdx += 1;
-        if (frameWorkCount < frameWorkBuf.length) frameWorkCount += 1;
+      function clearGapWindow() {
+        frameGapCount = 0;
+        frameGapIdx = 0;
+        lastPaintTs = 0;
+      }
+
+      function stepDownTier() {
+        if (qualityTier.id === "high") applyTier(TIER.medium);
+        else if (qualityTier.id === "medium") applyTier(TIER.low);
+        else return false;
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 2.5;
+        clearGapWindow();
+        return true;
+      }
+
+      function beginStepUpProbation(nextTier, baselineMed) {
+        if (stepUpLockSec > 0 && stepUpLockTierId === nextTier.id) return;
+        const prevId = qualityTier.id;
+        // Do not persist until probation proves the higher tier is sustainable
+        applyTier(nextTier, { persist: false });
+        probation = {
+          prevId,
+          nextId: nextTier.id,
+          baselineMed,
+          ignoreSec: 0.5, // skip resize/settle noise
+          watchSec: 2.0,
+          elapsed: 0
+        };
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 0;
+        clearGapWindow();
+      }
+
+      function failProbation() {
+        const prev = TIER[probation.prevId] || TIER.medium;
+        const failedId = probation.nextId;
+        // Escalate lock if the same higher tier failed recently
+        const escalate = stepUpLockTierId === failedId;
+        stepUpLockTierId = failedId;
+        // Long backoff so a fill-rate-bound device does not flicker probing up
+        stepUpLockSec = escalate ? 70 : 45;
+        probation = null;
+        applyTier(prev, { persist: true });
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 4;
+        clearGapWindow();
+      }
+
+      function passProbation() {
+        // Higher tier held — now remember it for the next race
+        persistAutoTier(qualityTier.id);
+        probation = null;
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 3;
+        clearGapWindow();
+      }
+
+      function notePaintSample(nowMs, wallDtSec) {
+        // Use actual painted-frame intervals (rAF delivery → next paint). This
+        // includes raster/GPU cost that JS render() timing misses. With pacing we
+        // target ~60 fps paints (~16.7 ms) even on 120 Hz displays, so a healthy
+        // device sits near 16–18 ms and a fill-rate-bound tablet sits at 30–50 ms.
+        if (paused || settleFrames > 0) {
+          lastPaintTs = 0;
+          return;
+        }
+        if (lastPaintTs > 0) {
+          const gap = nowMs - lastPaintTs;
+          // Ignore tab-switch / quiz stalls
+          if (gap > 0 && gap < 100) {
+            frameGapBuf[frameGapIdx % frameGapBuf.length] = gap;
+            frameGapIdx += 1;
+            if (frameGapCount < frameGapBuf.length) frameGapCount += 1;
+          }
+        }
+        lastPaintTs = nowMs;
+
         if (qualityMode() !== "auto") return;
+
+        if (stepUpLockSec > 0) {
+          stepUpLockSec = Math.max(0, stepUpLockSec - wallDtSec);
+          if (stepUpLockSec <= 0) stepUpLockTierId = null;
+        }
+
+        // Probation: after stepping up, immediately revert if gaps degrade
+        if (probation) {
+          probation.elapsed += wallDtSec;
+          if (probation.elapsed < probation.ignoreSec) return;
+          if (frameGapCount < 20) return;
+          const med = medianGapMs();
+          const degrade =
+            med > 24 ||
+            med > Math.max(20, probation.baselineMed * 1.25);
+          if (degrade) {
+            failProbation();
+            return;
+          }
+          if (probation.elapsed >= probation.ignoreSec + probation.watchSec) {
+            passProbation();
+          }
+          return;
+        }
+
         if (tierCooldown > 0) {
           tierCooldown -= wallDtSec;
           return;
         }
-        if (frameWorkCount < 30) return;
-        const med = medianWorkMs();
-        // 60 fps budget ≈ 16.7 ms. Step down when work eats most of it; step up
-        // when there is clear headroom (works while paced at ~15–16 ms gaps).
-        if (med > 11) {
+        if (frameGapCount < 40) return;
+
+        const med = medianGapMs();
+        // Paced target ≈ 16.7 ms. Step down when paints fall clearly behind;
+        // step up only when firmly at the paced cadence (not merely "almost").
+        if (med > 22) {
           badFrameAccum += wallDtSec;
           goodFrameAccum = 0;
-          if (badFrameAccum >= 1.5) {
-            if (qualityTier.id === "high") applyTier(TIER.medium);
-            else if (qualityTier.id === "medium") applyTier(TIER.low);
-            badFrameAccum = 0;
-            goodFrameAccum = 0;
-            tierCooldown = 2.5;
-            frameWorkCount = 0;
-            frameWorkIdx = 0;
-          }
-        } else if (med < 5.5) {
+          if (badFrameAccum >= 1.1) stepDownTier();
+        } else if (med < 17.2) {
+          // Truly keeping up with paced ~60 fps — try a higher tier (with probation)
           goodFrameAccum += wallDtSec;
           badFrameAccum = 0;
-          if (goodFrameAccum >= 4) {
-            if (qualityTier.id === "low") applyTier(TIER.medium);
-            else if (qualityTier.id === "medium") applyTier(TIER.high);
-            badFrameAccum = 0;
-            goodFrameAccum = 0;
-            tierCooldown = 3;
-            frameWorkCount = 0;
-            frameWorkIdx = 0;
+          if (goodFrameAccum >= 7) {
+            if (qualityTier.id === "low") beginStepUpProbation(TIER.medium, med);
+            else if (qualityTier.id === "medium") beginStepUpProbation(TIER.high, med);
+            else goodFrameAccum = 0;
           }
         } else {
           badFrameAccum = Math.max(0, badFrameAccum - wallDtSec * 0.5);
-          goodFrameAccum = Math.max(0, goodFrameAccum - wallDtSec * 0.25);
+          goodFrameAccum = Math.max(0, goodFrameAccum - wallDtSec * 0.3);
         }
       }
 
@@ -2972,8 +3072,7 @@
         sctx.fillStyle = skyGrad;
         sctx.fillRect(0, 0, skyCache.width, skyH);
 
-        // Seamless hills / stars strip at backing resolution.
-        // Baseline matches the original horizon at viewH * 0.5 (not the sky bottom).
+        // Seamless hills strip at backing resolution (space stars are drawn live like main).
         if (!hillsCache) hillsCache = document.createElement("canvas");
         const scaleY = bh / Math.max(1, viewH);
         const scaleX = bw / Math.max(1, viewW);
@@ -3004,13 +3103,6 @@
           hctx.lineTo(tilePx, hillPxH);
           hctx.closePath();
           hctx.fill();
-        } else if (worldCfg.id === "space") {
-          hctx.fillStyle = "#ffffff";
-          for (let s = 0; s < 26; s++) {
-            const sx = ((s * 97) % tileCss) * scaleX;
-            const sy = ((s * 43) % (viewH * 0.44)) * scaleY;
-            hctx.fillRect(sx, sy, Math.max(2, 2.5 * scaleX), Math.max(2, 2.5 * scaleY));
-          }
         }
         skyCacheKey = key;
       }
@@ -3656,15 +3748,21 @@
         if (skyCache) {
           ctx.drawImage(skyCache, 0, 0, skyCache.width, skyCache.height, 0, 0, viewW, viewH * 0.52);
         }
-        if (hillsCache && hillsCache.width > 0 && (qualityTier.hills || worldCfg.id === "space")) {
-          // Original parallax: hills use full shift; space stars used 0.4x
-          const shiftFactor = worldCfg.id === "space" ? 0.4 : 1;
-          const shiftCss = parallaxShift * shiftFactor;
+        // Space stars: same live draw as main (top 44%, 0.4x parallax) — cheap and unclipped
+        if (worldCfg.id === "space") {
+          ctx.fillStyle = "#ffffff";
+          const starShift = parallaxShift * 0.4;
+          for (let s = 0; s < 26; s++) {
+            const sx = ((s * 97 - starShift) % viewW + viewW) % viewW;
+            const sy = (s * 43) % (viewH * 0.44);
+            ctx.fillRect(sx, sy, 2.5, 2.5);
+          }
+        } else if (hillsCache && hillsCache.width > 0 && qualityTier.hills) {
+          const shiftCss = parallaxShift;
           const tileCss = Math.max(1, hillsTileCssW);
-          let sxCss = ((shiftCss % tileCss) + tileCss) % tileCss;
+          const sxCss = ((shiftCss % tileCss) + tileCss) % tileCss;
           const destY = viewH * 0.5 - 70; // horizon baseline at viewH*0.5 (original)
           const destH = 70;
-          const scaleX = hillsCache.width / tileCss;
           // Draw two tiles so wrap is seamless even for left (negative) curves
           for (let pass = 0; pass < 2; pass++) {
             const destX = pass === 0 ? -sxCss : -sxCss + tileCss;
@@ -3863,11 +3961,10 @@
             lastResizeTierId = "";
             resizeCanvas();
           }
-          const t0 = performance.now();
+          const paintNow = performance.now();
           render();
-          const renderCost = performance.now() - t0;
-          // Adaptive controller uses work time (headroom), not paced gaps
-          noteRenderSample(renderCost, Math.max(frameDt, FIXED_DT));
+          // Adaptive controller uses painted-frame intervals (real frame cost)
+          notePaintSample(paintNow, Math.max(frameDt, FIXED_DT));
           if (paused) pausedNeedsDraw = false;
         }
         rafId = window.requestAnimationFrame(loop);
@@ -4123,11 +4220,13 @@
           canvasH: canvas.height,
           pixels: canvas.width * canvas.height,
           drawDist: qualityTier.drawDist,
-          medianWorkMs: medianWorkMs(),
+          medianGapMs: +medianGapMs().toFixed(2),
           goodAccum: +goodFrameAccum.toFixed(2),
           badAccum: +badFrameAccum.toFixed(2),
           cooldown: +tierCooldown.toFixed(2),
-          samples: frameWorkCount
+          stepUpLockSec: +stepUpLockSec.toFixed(2),
+          probation: probation ? probation.nextId : null,
+          samples: frameGapCount
         };
       }
 
