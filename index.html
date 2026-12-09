@@ -2703,12 +2703,15 @@
       const CRUISE_SPEED_KMH = 320;
       const TOTAL_CHECKPOINTS = 5;
       const CHECKPOINT_INTERVAL_SEGMENTS = 95;
-      const MAX_CANVAS_PIXELS = 1600000;
+      // Per-tier pixel budgets: High stays sharp on tablets; Medium/Low tighten fill rate.
       const TIER = {
-        high: { id: "high", drawDist: 115, renderScale: 1.0, smoke: 48, lines: 40, sparkles: 10, props: true, hills: true, lite: false },
-        medium: { id: "medium", drawDist: 72, renderScale: 0.65, smoke: 20, lines: 16, sparkles: 5, props: true, hills: true, lite: true },
-        low: { id: "low", drawDist: 50, renderScale: 0.5, smoke: 10, lines: 8, sparkles: 3, props: false, hills: false, lite: true }
+        high: { id: "high", drawDist: 115, minCssScale: 1.0, maxPixels: 2800000, smoke: 48, lines: 40, sparkles: 10, props: true, hills: true, groundStride: 1, lite: false },
+        medium: { id: "medium", drawDist: 80, minCssScale: 0.9, maxPixels: 1400000, smoke: 24, lines: 20, sparkles: 6, props: true, hills: true, groundStride: 2, lite: true },
+        low: { id: "low", drawDist: 55, minCssScale: 0.9, maxPixels: 1000000, smoke: 12, lines: 10, sparkles: 3, props: false, hills: false, groundStride: 2, lite: true }
       };
+      const AUTO_TIER_KEY = "maths_racer_v1_auto_tier";
+      const HILL_PERIOD = (Math.PI * 2) / 0.008; // seamless period for sin(x * 0.008)
+      const DEBUG_PERF = /(?:\?|&)debug=1(?:&|$)/.test(String(window.location && window.location.search || ""));
 
       const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -2793,28 +2796,31 @@
       // View metrics + adaptive quality
       let viewW = 800;
       let viewH = 450;
-      let backingScale = 1;
-      let renderScale = 1;
       let qualityTier = TIER.high;
       let activeCarPaint = Profiles.CAR_PAINTS[0];
       let skyCache = null;
       let skyCacheKey = "";
-      let skyCacheW = 0;
-      let skyCacheH = 0;
       let hillsCache = null;
+      let hillsTileCssW = 0;
       let lastResizeCssW = 0;
       let lastResizeCssH = 0;
-      let lastResizeTierScale = -1;
-      let frameTimeBuf = new Float64Array(90);
-      let frameTimeCount = 0;
-      let frameTimeIdx = 0;
+      let lastResizeTierId = "";
+      let frameWorkBuf = new Float64Array(90);
+      let medianScratch = new Float64Array(90);
+      let frameWorkCount = 0;
+      let frameWorkIdx = 0;
       let badFrameAccum = 0;
       let goodFrameAccum = 0;
       let tierCooldown = 0;
+      let pendingTierResize = false;
       let hudLastTs = 0;
       let hudCache = { stars: -1, cp: "", pct: -1, speed: -1, combo: -1 };
       let pausedNeedsDraw = true;
-      let lastRenderTs = 0;
+      let rememberedAutoTierId = "medium";
+      try {
+        const stored = window.sessionStorage && sessionStorage.getItem(AUTO_TIER_KEY);
+        if (stored === "high" || stored === "medium" || stored === "low") rememberedAutoTierId = stored;
+      } catch (err) { /* private mode */ }
 
       function qualityMode() {
         const s = Profiles.getSettings();
@@ -2823,15 +2829,24 @@
         return s.highQuality === false ? "low" : "auto";
       }
 
+      function persistAutoTier(tierId) {
+        rememberedAutoTierId = tierId;
+        try {
+          if (window.sessionStorage) sessionStorage.setItem(AUTO_TIER_KEY, tierId);
+        } catch (err) { /* ignore */ }
+      }
+
       function applyTier(tier) {
+        const changed = !qualityTier || qualityTier.id !== tier.id;
         qualityTier = tier;
-        renderScale = tier.renderScale;
         document.body.classList.toggle("perf-lite", !!tier.lite);
         document.body.dataset.qualityTier = tier.id;
         document.body.dataset.qualityMode = qualityMode();
-        // Force canvas resize if render scale changed
-        lastResizeTierScale = -1;
-        if (running) resizeCanvas();
+        if (qualityMode() === "auto") persistAutoTier(tier.id);
+        if (changed && running) {
+          // Defer resize to the start of the next paint so we never clear mid-frame
+          pendingTierResize = true;
+        }
       }
 
       function lockedTierFromMode() {
@@ -2841,47 +2856,74 @@
         return null;
       }
 
+      function rememberedAutoTier() {
+        try {
+          const stored = window.sessionStorage && sessionStorage.getItem(AUTO_TIER_KEY);
+          if (stored === "high" || stored === "medium" || stored === "low") {
+            rememberedAutoTierId = stored;
+          }
+        } catch (err) { /* ignore */ }
+        return TIER[rememberedAutoTierId] || TIER.medium;
+      }
+
       function syncTierFromSettings() {
         const locked = lockedTierFromMode();
-        if (locked) applyTier(locked);
-        else applyTier(TIER.high);
+        applyTier(locked || rememberedAutoTier());
+        if (running) {
+          pendingTierResize = false;
+          lastResizeTierId = "";
+          resizeCanvas();
+        }
       }
 
       function resetAdaptive() {
-        frameTimeCount = 0;
-        frameTimeIdx = 0;
+        frameWorkCount = 0;
+        frameWorkIdx = 0;
         badFrameAccum = 0;
         goodFrameAccum = 0;
-        tierCooldown = 1.5;
+        tierCooldown = 1.2;
         const locked = lockedTierFromMode();
-        applyTier(locked || TIER.high);
+        // Auto resumes at the last settled tier (Medium default) so weak devices
+        // do not spend the opening stretch stuck on High.
+        applyTier(locked || rememberedAutoTier());
+        pendingTierResize = false;
       }
 
-      function medianFrameMs() {
-        if (frameTimeCount <= 0) return 16;
-        const n = frameTimeCount;
-        const tmp = [];
-        for (let i = 0; i < n; i++) tmp.push(frameTimeBuf[i]);
-        tmp.sort((a, b) => a - b);
-        return tmp[(tmp.length - 1) >> 1];
+      function medianWorkMs() {
+        const n = frameWorkCount;
+        if (n <= 0) return 8;
+        for (let i = 0; i < n; i++) medianScratch[i] = frameWorkBuf[i];
+        // In-place insertion sort into fixed scratch (no per-sample allocations)
+        for (let i = 1; i < n; i++) {
+          const v = medianScratch[i];
+          let j = i - 1;
+          while (j >= 0 && medianScratch[j] > v) {
+            medianScratch[j + 1] = medianScratch[j];
+            j -= 1;
+          }
+          medianScratch[j + 1] = v;
+        }
+        return medianScratch[(n - 1) >> 1];
       }
 
-      function noteRenderSample(renderGapMs, wallDtSec) {
-        // Adaptive quality must track painted-frame cost, not rAF tick gaps
-        // (frame pacing intentionally creates many tiny skipped ticks).
+      function noteRenderSample(renderWorkMs, wallDtSec) {
+        // Track GPU/CPU work per painted frame (not paced inter-frame gaps).
+        // At 60 Hz, gaps sit near 16 ms even when the device is comfortable, so
+        // step-up/step-down must use frame-budget headroom from work time.
         if (paused || settleFrames > 0) return;
-        frameTimeBuf[frameTimeIdx % frameTimeBuf.length] = renderGapMs;
-        frameTimeIdx += 1;
-        if (frameTimeCount < frameTimeBuf.length) frameTimeCount += 1;
+        frameWorkBuf[frameWorkIdx % frameWorkBuf.length] = renderWorkMs;
+        frameWorkIdx += 1;
+        if (frameWorkCount < frameWorkBuf.length) frameWorkCount += 1;
         if (qualityMode() !== "auto") return;
         if (tierCooldown > 0) {
           tierCooldown -= wallDtSec;
           return;
         }
-        if (frameTimeCount < 30) return;
-        const med = medianFrameMs();
-        // ~60 fps target with hysteresis: step down above ~17 ms, step up below ~11 ms
-        if (med > 17) {
+        if (frameWorkCount < 30) return;
+        const med = medianWorkMs();
+        // 60 fps budget ≈ 16.7 ms. Step down when work eats most of it; step up
+        // when there is clear headroom (works while paced at ~15–16 ms gaps).
+        if (med > 11) {
           badFrameAccum += wallDtSec;
           goodFrameAccum = 0;
           if (badFrameAccum >= 1.5) {
@@ -2890,20 +2932,20 @@
             badFrameAccum = 0;
             goodFrameAccum = 0;
             tierCooldown = 2.5;
-            frameTimeCount = 0;
-            frameTimeIdx = 0;
+            frameWorkCount = 0;
+            frameWorkIdx = 0;
           }
-        } else if (med < 11) {
+        } else if (med < 5.5) {
           goodFrameAccum += wallDtSec;
           badFrameAccum = 0;
-          if (goodFrameAccum >= 8) {
+          if (goodFrameAccum >= 4) {
             if (qualityTier.id === "low") applyTier(TIER.medium);
             else if (qualityTier.id === "medium") applyTier(TIER.high);
             badFrameAccum = 0;
             goodFrameAccum = 0;
-            tierCooldown = 4;
-            frameTimeCount = 0;
-            frameTimeIdx = 0;
+            tierCooldown = 3;
+            frameWorkCount = 0;
+            frameWorkIdx = 0;
           }
         } else {
           badFrameAccum = Math.max(0, badFrameAccum - wallDtSec * 0.5);
@@ -2916,44 +2958,60 @@
       }
 
       function ensureSkyCache() {
-        const key = `${worldCfg.id}|${viewW}|${Math.floor(viewH)}|${qualityTier.hills ? 1 : 0}`;
-        if (skyCache && skyCacheKey === key && skyCacheW === viewW) return;
-        skyCacheW = viewW;
-        skyCacheH = Math.ceil(viewH * 0.52);
+        const bw = canvas.width;
+        const bh = canvas.height;
+        const key = `${worldCfg.id}|${bw}x${bh}|${qualityTier.hills ? 1 : 0}|${worldCfg.skyTop}`;
+        if (skyCache && skyCacheKey === key) return;
+
+        const skyH = Math.max(1, Math.ceil(bh * 0.52));
         if (!skyCache) skyCache = document.createElement("canvas");
-        skyCache.width = Math.max(1, Math.floor(viewW));
-        skyCache.height = Math.max(1, skyCacheH);
+        skyCache.width = Math.max(1, bw);
+        skyCache.height = skyH;
         const sctx = skyCache.getContext("2d", { alpha: false }) || skyCache.getContext("2d");
-        const skyGrad = sctx.createLinearGradient(0, 0, 0, skyCache.height);
+        const skyGrad = sctx.createLinearGradient(0, 0, 0, skyH);
         skyGrad.addColorStop(0, worldCfg.skyTop);
         skyGrad.addColorStop(1, worldCfg.skyBottom);
         sctx.fillStyle = skyGrad;
-        sctx.fillRect(0, 0, skyCache.width, skyCache.height);
+        sctx.fillRect(0, 0, skyCache.width, skyH);
 
-        // Hills strip is wider so parallax can scroll cheaply via drawImage sx
+        // Seamless hills / stars strip at backing resolution.
+        // Baseline matches the original horizon at viewH * 0.5 (not the sky bottom).
         if (!hillsCache) hillsCache = document.createElement("canvas");
-        const hillsW = Math.max(1, Math.floor(viewW + 160));
-        hillsCache.width = hillsW;
-        hillsCache.height = skyCache.height;
+        const scaleY = bh / Math.max(1, viewH);
+        const scaleX = bw / Math.max(1, viewW);
+        const tileCss = Math.max(1, Math.round(HILL_PERIOD));
+        hillsTileCssW = tileCss;
+        const tilePx = Math.max(1, Math.round(tileCss * scaleX));
+        // Height covers from horizon-up peaks (max ~66 CSS px) down to horizon
+        const hillCssH = 70;
+        const hillPxH = Math.max(1, Math.ceil(hillCssH * scaleY));
+        hillsCache.width = tilePx;
+        hillsCache.height = hillPxH;
         const hctx = hillsCache.getContext("2d");
-        hctx.clearRect(0, 0, hillsW, hillsCache.height);
+        hctx.clearRect(0, 0, tilePx, hillPxH);
+
         if (qualityTier.hills && worldCfg.id !== "space") {
           hctx.fillStyle = "rgba(15, 23, 42, 0.16)";
           hctx.beginPath();
-          hctx.moveTo(0, hillsCache.height);
-          for (let x = 0; x <= hillsW + 80; x += 80) {
-            const hh = Math.sin(x * 0.008) * 28 + 38;
-            hctx.lineTo(x, hillsCache.height - hh);
+          // Closed strip with matching end heights so tiled draws have no vertical seam
+          const hhAt = (cssX) => Math.sin(cssX * 0.008) * 28 + 38;
+          hctx.moveTo(0, hillPxH);
+          hctx.lineTo(0, hillPxH - hhAt(0) * scaleY);
+          const step = Math.max(8, Math.round(40 * scaleX));
+          for (let x = step; x < tilePx; x += step) {
+            const cssX = x / scaleX;
+            hctx.lineTo(x, hillPxH - hhAt(cssX) * scaleY);
           }
-          hctx.lineTo(hillsW, hillsCache.height);
+          hctx.lineTo(tilePx, hillPxH - hhAt(tileCss) * scaleY);
+          hctx.lineTo(tilePx, hillPxH);
           hctx.closePath();
           hctx.fill();
         } else if (worldCfg.id === "space") {
           hctx.fillStyle = "#ffffff";
           for (let s = 0; s < 26; s++) {
-            const sx = (s * 97) % hillsW;
-            const sy = (s * 43) % (hillsCache.height * 0.9);
-            hctx.fillRect(sx, sy, 2.5, 2.5);
+            const sx = ((s * 97) % tileCss) * scaleX;
+            const sy = ((s * 43) % (viewH * 0.44)) * scaleY;
+            hctx.fillRect(sx, sy, Math.max(2, 2.5 * scaleX), Math.max(2, 2.5 * scaleY));
           }
         }
         skyCacheKey = key;
@@ -2963,33 +3021,29 @@
         const rect = canvas.getBoundingClientRect();
         const cssW = Math.max(300, rect.width || window.innerWidth);
         const cssH = Math.max(200, rect.height || window.innerHeight);
-        const tierScale = qualityTier.renderScale;
+        const tierId = qualityTier.id;
         if (
           cssW === lastResizeCssW &&
           cssH === lastResizeCssH &&
-          tierScale === lastResizeTierScale &&
+          tierId === lastResizeTierId &&
           canvas.width > 0
         ) {
           return;
         }
         lastResizeCssW = cssW;
         lastResizeCssH = cssH;
-        lastResizeTierScale = tierScale;
+        lastResizeTierId = tierId;
         viewW = cssW;
         viewH = cssH;
 
         const dprCap = Math.min(window.devicePixelRatio || 1, 2);
-        // First cap total pixels at High-equivalent DPR, then apply tier renderScale on top
-        // so Medium/Low still reduce fill cost on large tablet canvases.
-        let baseScale = dprCap;
-        const rawPixels = viewW * viewH * baseScale * baseScale;
-        if (rawPixels > MAX_CANVAS_PIXELS) {
-          baseScale *= Math.sqrt(MAX_CANVAS_PIXELS / rawPixels);
+        let scale = dprCap;
+        const rawPixels = viewW * viewH * scale * scale;
+        if (rawPixels > qualityTier.maxPixels) {
+          scale *= Math.sqrt(qualityTier.maxPixels / rawPixels);
         }
-        let scale = baseScale * tierScale;
-        scale = Math.max(0.5, Math.min(dprCap, scale));
-        backingScale = scale;
-        renderScale = tierScale;
+        // Keep at least minCssScale canvas pixels per CSS pixel (Low ≈ 0.9)
+        scale = Math.max(qualityTier.minCssScale, Math.min(dprCap, scale));
 
         const bw = Math.max(1, Math.floor(viewW * scale));
         const bh = Math.max(1, Math.floor(viewH * scale));
@@ -3603,17 +3657,26 @@
         const parallaxShift = ((currentSeg ? currentSeg.curve : 0) * 35);
 
         if (skyCache) {
-          ctx.drawImage(skyCache, 0, 0, viewW, viewH * 0.52);
+          ctx.drawImage(skyCache, 0, 0, skyCache.width, skyCache.height, 0, 0, viewW, viewH * 0.52);
         }
-        if (hillsCache && (qualityTier.hills || worldCfg.id === "space")) {
-          const stripW = hillsCache.width;
-          let sx = ((parallaxShift % stripW) + stripW) % stripW;
-          // Draw twice if wrap needed
-          const destH = viewH * 0.52;
-          const copyW = Math.min(viewW, stripW - sx);
-          ctx.drawImage(hillsCache, sx, 0, copyW, hillsCache.height, 0, 0, copyW, destH);
-          if (copyW < viewW) {
-            ctx.drawImage(hillsCache, 0, 0, viewW - copyW, hillsCache.height, copyW, 0, viewW - copyW, destH);
+        if (hillsCache && hillsCache.width > 0 && (qualityTier.hills || worldCfg.id === "space")) {
+          // Original parallax: hills use full shift; space stars used 0.4x
+          const shiftFactor = worldCfg.id === "space" ? 0.4 : 1;
+          const shiftCss = parallaxShift * shiftFactor;
+          const tileCss = Math.max(1, hillsTileCssW);
+          let sxCss = ((shiftCss % tileCss) + tileCss) % tileCss;
+          const destY = viewH * 0.5 - 70; // horizon baseline at viewH*0.5 (original)
+          const destH = 70;
+          const scaleX = hillsCache.width / tileCss;
+          // Draw two tiles so wrap is seamless even for left (negative) curves
+          for (let pass = 0; pass < 2; pass++) {
+            const destX = pass === 0 ? -sxCss : -sxCss + tileCss;
+            if (destX >= viewW || destX + tileCss <= 0) continue;
+            ctx.drawImage(
+              hillsCache,
+              0, 0, hillsCache.width, hillsCache.height,
+              destX, destY, tileCss, destH
+            );
           }
         }
 
@@ -3648,9 +3711,8 @@
           if (p2.y >= maxY || p2.y >= p1.y) continue;
 
           const alt = Math.floor(segIdx / 2) % 2 === 0;
-          // Full-width ground strips are the main fill-rate cost. High keeps them;
-          // Medium draws every other strip; Low relies on the single base ground fill.
-          if (qualityTier.id === "high" || (qualityTier.id === "medium" && alt)) {
+          // Ground stripes give speed cues; High every segment, Medium/Low every other.
+          if ((segIdx % qualityTier.groundStride) === 0) {
             ctx.fillStyle = alt ? worldCfg.groundA : worldCfg.groundB;
             ctx.fillRect(0, p2.y, viewW, p1.y - p2.y + 1);
           }
@@ -3669,8 +3731,8 @@
             alt ? worldCfg.roadA : worldCfg.roadB
           );
 
-          // Lane dividers (skip on Low to save fill)
-          if (alt && qualityTier.id !== "low") {
+          // Lane dividers stay in every tier (cheap; kids need the steering guide)
+          if (alt) {
             const lw1 = Math.max(1.5, p1.w * 0.025);
             const lw2 = Math.max(1, p2.w * 0.025);
             drawPolygon(p1.x - p1.w * 0.34, p1.y, lw1, p2.x - p2.w * 0.34, p2.y, lw2, LANE_WHITE);
@@ -3749,7 +3811,7 @@
         }
 
         ctx.restore();
-        if (window.__MR_ON_RENDER) {
+        if (DEBUG_PERF && window.__MR_ON_RENDER) {
           try { window.__MR_ON_RENDER(performance.now()); } catch (err) { /* profiling hook only */ }
         }
       }
@@ -3760,6 +3822,11 @@
           // Discard the first sample so a long gap after start/resume cannot spike dt
           lastTimestamp = timestamp;
           settleFrames = Math.max(settleFrames, 2);
+          if (pendingTierResize) {
+            pendingTierResize = false;
+            lastResizeTierId = "";
+            resizeCanvas();
+          }
           render();
           pausedNeedsDraw = false;
           rafId = window.requestAnimationFrame(loop);
@@ -3791,31 +3858,35 @@
         }
 
         // Frame pacing: on high-Hz displays, skip redraws when no physics step ran
-        const needDraw = steps > 0 || settleFrames > 0 || (paused && pausedNeedsDraw) || frameDt >= (1 / 55);
+        const needDraw = steps > 0 || settleFrames > 0 || pendingTierResize || (paused && pausedNeedsDraw) || frameDt >= (1 / 55);
         if (needDraw) {
+          // Apply deferred tier resize before painting to avoid a blank cleared frame
+          if (pendingTierResize) {
+            pendingTierResize = false;
+            lastResizeTierId = "";
+            resizeCanvas();
+          }
           const t0 = performance.now();
           render();
-          const t1 = performance.now();
-          const renderCost = t1 - t0;
-          const gap = lastRenderTs ? (t1 - lastRenderTs) : Math.max(renderCost, frameDt * 1000);
-          lastRenderTs = t1;
-          // Use inter-render gap for both the sample and hysteresis clock (not rAF tick dt)
-          noteRenderSample(Math.max(renderCost, gap * 0.9), Math.max(gap / 1000, FIXED_DT));
+          const renderCost = performance.now() - t0;
+          // Adaptive controller uses work time (headroom), not paced gaps
+          noteRenderSample(renderCost, Math.max(frameDt, FIXED_DT));
           if (paused) pausedNeedsDraw = false;
         }
         rafId = window.requestAnimationFrame(loop);
       }
 
       function updateHUD(force) {
-        const now = performance.now();
-        if (!force && now - hudLastTs < 100) return;
-        hudLastTs = now;
-
+        // Stars always refresh immediately so quiz bonuses never look stale
         const starsVal = starsCollectedRoad + bonusStarsQuiz;
         if (force || starsVal !== hudCache.stars) {
           hudCache.stars = starsVal;
           document.getElementById("hud-stars").textContent = String(starsVal);
         }
+
+        const now = performance.now();
+        if (!force && now - hudLastTs < 100) return;
+        hudLastTs = now;
         const displayCp = Math.min(TOTAL_CHECKPOINTS, nextCheckpoint);
         const cpText = `${displayCp}/${TOTAL_CHECKPOINTS}`;
         if (force || cpText !== hudCache.cp) {
@@ -3917,9 +3988,8 @@
               settleFrames = 4;
               paused = false;
               pausedNeedsDraw = true;
-              badFrameAccum = 0;
-              goodFrameAccum = 0;
-              tierCooldown = Math.max(tierCooldown, 1.5);
+              // Keep Auto step-up/down accumulators across checkpoints so a smooth
+              // device can climb tiers within one race (settleFrames still skips launch spikes).
               updateHUD(true);
             }
           }, 1150);
@@ -4017,7 +4087,7 @@
 
         document.body.classList.add("racing-lock");
         lastResizeCssW = 0;
-        lastResizeTierScale = -1;
+        lastResizeTierId = "";
         resizeCanvas();
         updateHUD(true);
 
@@ -4046,16 +4116,21 @@
       }
 
       function getPerfSnapshot() {
+        const cssScale = viewW > 0 ? canvas.width / viewW : 1;
         return {
           tier: qualityTier.id,
           mode: qualityMode(),
-          renderScale,
-          backingScale,
+          rememberedAutoTier: rememberedAutoTierId,
+          cssScale: +cssScale.toFixed(3),
           canvasW: canvas.width,
           canvasH: canvas.height,
           pixels: canvas.width * canvas.height,
           drawDist: qualityTier.drawDist,
-          medianFrameMs: medianFrameMs()
+          medianWorkMs: medianWorkMs(),
+          goodAccum: +goodFrameAccum.toFixed(2),
+          badAccum: +badFrameAccum.toFixed(2),
+          cooldown: +tierCooldown.toFixed(2),
+          samples: frameWorkCount
         };
       }
 
@@ -4099,8 +4174,8 @@
         setSteer,
         toggleAutoDrive,
         isAutoDrive: () => autoDrive,
-        getPerfSnapshot,
         syncTierFromSettings,
+        getPerfSnapshot: DEBUG_PERF ? getPerfSnapshot : undefined,
         handleQuestionAnswer,
         repeatQuestionSpeech: () => activeQuestion && Speech.speak(activeQuestion.speechText),
         getCurrentIndices,
@@ -4981,7 +5056,10 @@
       };
     })();
 
-    window.MathsRacer = { Storage, Profiles, QuestionEngine, Speech, AudioFX, Race, UI };
+    // Debug/profiling surface only when ?debug=1 is present
+    if (/(?:\?|&)debug=1(?:&|$)/.test(String(window.location && window.location.search || ""))) {
+      window.MathsRacer = { Storage, Profiles, QuestionEngine, Speech, AudioFX, Race, UI };
+    }
 
     window.addEventListener("DOMContentLoaded", () => {
       UI.init();

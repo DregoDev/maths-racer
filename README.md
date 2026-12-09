@@ -26,9 +26,9 @@ Works offline once loaded. No accounts, no cookies, no analytics, and no network
 
 The Quality toggle cycles **Auto / High / Low** (default Auto).
 
-- **Auto** starts on High and steps down to Medium then Low if frame time stays high (and steps back up when the device keeps up).
-- **High** keeps the full draw distance, particles, and detail (same look as before on capable devices).
-- **Low** caps canvas pixels, shortens draw distance, and drops expensive blur/hills for tablets and low-end devices.
+- **Auto** remembers the last settled tier for the browser tab (session) and resumes there on the next race. It steps down when paint work eats most of a 60 fps frame budget, and steps back up when there is clear headroom (so it can recover after a temporary slowdown even on paced 60 Hz displays). Medium is preferred for weak devices; Low is the last resort.
+- **High** keeps full draw distance, particles, and detail. On large tablets it may soft-cap around ~2.8 Mpx so fill rate stays sane while staying near native sharpness.
+- **Medium / Low** use tighter pixel caps, shorter draw distance, and drop HUD blur. Lane markings and ground speed stripes stay visible in every tier. Low also drops distant hills/props.
 
 Saves still write the legacy `highQuality` flag (`false` only when Quality is Low) so older backups keep working.
 
