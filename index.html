@@ -1287,19 +1287,29 @@
     <div class="info-modal-box" style="border-color: var(--accent-green);">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
         <h3 id="popia-title" style="font-size:1.25rem;">🛡️ POPIA Privacy &amp; Child Safety Notice</h3>
-        <span class="popia-badge">100% Local &amp; Offline</span>
+        <span class="popia-badge">Nickname Only • Local Saves</span>
       </div>
 
       <div class="info-section">
         <h4>No Personal Information Collected</h4>
         <p>
           In line with South Africa's <strong>Protection of Personal Information Act (POPIA)</strong>,
-          Maths Racer collects, stores, and sends <strong>zero personal information</strong>:
+          Maths Racer does <strong>not</strong> collect personal information about players:
         </p>
         <ul class="info-list">
           <li><strong>No real names or surnames</strong> needed: please use a <strong>fun nickname only</strong> (like <em>Turbo</em>, <em>Ace</em>, or <em>Star</em>, up to 20 characters).</li>
-          <li><strong>No</strong> email addresses, ages, birthdays, school names, locations, cookies, analytics, or online uploads.</li>
+          <li><strong>No</strong> email addresses, ages, birthdays, school names, or locations.</li>
+          <li><strong>No names, profiles, scores, or answers ever leave this device.</strong> Everything about your racer stays in the browser.</li>
         </ul>
+      </div>
+
+      <div class="info-section">
+        <h4>Anonymous Visit Statistics</h4>
+        <p>
+          When online, the game uses <strong>Cloudflare Web Analytics</strong> for cookieless, anonymous visit statistics
+          (such as page visits, country, and browser/device type). It does not use cookies and does not send nicknames,
+          profiles, scores, or quiz answers. The game still works fully if that script is blocked or you are offline.
+        </p>
       </div>
 
       <div class="info-section">
@@ -1400,8 +1410,9 @@
       <div class="info-section">
         <h4>Offline, Ad-Free &amp; POPIA-Safe</h4>
         <ul class="info-list">
-          <li><strong>No Personal Data:</strong> No real names, ages, schools, accounts, cookies, tracking, or external servers.</li>
-          <li><strong>Works Offline:</strong> Runs completely in your browser with built-in sound effects and speech synthesis.</li>
+          <li><strong>No Personal Data:</strong> No real names, ages, schools, or accounts. Nicknames, scores, and answers stay on this device.</li>
+          <li><strong>Anonymous visits only:</strong> When online, the game uses Cloudflare Web Analytics for cookieless, anonymous visit statistics (page visits, country, and browser/device type). Nicknames, profiles, scores, and answers never leave this device.</li>
+          <li><strong>Works Offline:</strong> Runs in your browser with built-in sound effects and speech synthesis; the game still works fully if you are offline or the analytics script fails to load.</li>
           <li><strong>Works on Any Screen:</strong> Plays smoothly on phones, tablets, computers, and embedded Google Sites pages.</li>
         </ul>
       </div>
@@ -5285,5 +5296,6 @@
       UI.init();
     });
   </script>
+  <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "c41fea09698f4d75a5b31a058d10f3c7"}'></script><!-- End Cloudflare Web Analytics -->
 </body>
 </html>

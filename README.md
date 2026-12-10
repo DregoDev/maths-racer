@@ -4,7 +4,7 @@ A mobile-first HTML5 maths racing game for children aged 7-11, aligned with the 
 
 **Play on GitHub Pages:** https://dregodev.github.io/maths-racer/
 
-Works offline once loaded. No accounts, no cookies, no analytics, and no network calls after the page is fetched. Built for POPIA-friendly family use: nickname only, data stays on the device.
+Works offline once loaded. No accounts and no cookies. Nicknames, profiles, scores, and answers stay in the browser on this device. When online, the game uses [Cloudflare Web Analytics](https://www.cloudflare.com/web-analytics/) for cookieless, anonymous visit statistics (page visits, country, and browser/device type) — never names, profiles, scores, or answers. Built for POPIA-friendly family use.
 
 ## How to play
 
