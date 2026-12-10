@@ -13,7 +13,7 @@ Works offline once loaded. No accounts, no cookies, no analytics, and no network
 3. Choose a world. Worlds unlock with stars (see below).
 4. Pick a level (1-3). Turn on **Auto-drive** if you want the car to stay on the road while you focus on the maths.
 5. Tap **Start Race**. Steer with the big LEFT / RIGHT buttons (or swipe / arrow keys / A D on desktop). Collect stars across different lanes and steer around friendly cones, puddles, and rocks (hits only slow you briefly).
-6. Drive through **5 checkpoint gates**, with about **15 seconds** of driving between questions (including the launch after each gate). Each gate pauses the race for one question with four big answers. Wrong answers show a gentle teaching explanation, then you try again. There is no game over for maths mistakes.
+6. Drive through **5 checkpoint gates**, with about **15 seconds** from race start to the first gate and between questions (including the launch after each gate). Each gate pauses the race for one question with four big answers. Wrong answers show a gentle teaching explanation, then you try again. There is no game over for maths mistakes.
 7. After the race, see your 1-3 star rating, accuracy, streak, and total stars. Retry, go to the next level, or return to Worlds.
 
 ### Speech, sound, and haptics
@@ -26,7 +26,7 @@ Works offline once loaded. No accounts, no cookies, no analytics, and no network
 
 The Quality toggle cycles **Auto / High / Low** (default Auto).
 
-- **Auto** remembers the last settled tier for the browser tab (session) and resumes there on the next race. It watches real painted-frame intervals (not just JS draw time): steps down when paints fall behind a paced ~60 fps target, and steps back up only when that target is sustained — with a short probation that reverts and backs off if the higher tier immediately drops fps. Medium is preferred for weak devices; Low is the last resort.
+- **Auto** remembers the last settled tier for the browser tab (session) and resumes there on the next race. It watches real painted-frame intervals against the detected display/paced refresh: steps down when paints fall clearly behind, and steps back up only when that cadence is sustained — with probation plus escalating backoff (and at most one probe attempt per race-start/quiz-resume window) so failed upgrades do not flicker. Medium is preferred for weak devices; Low is the last resort.
 - **High** keeps full draw distance, particles, and detail. On large tablets it may soft-cap around ~2.8 Mpx so fill rate stays sane while staying near native sharpness.
 - **Medium / Low** use tighter pixel caps, shorter draw distance, and drop HUD blur. Lane markings and ground speed stripes stay visible in every tier. Low also drops distant hills/props.
 

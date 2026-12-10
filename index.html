@@ -2696,10 +2696,10 @@
       const MAX_SPEED_KMH = 400;
       const CRUISE_SPEED_KMH = 320;
       const TOTAL_CHECKPOINTS = 5;
-      // Single source of truth for gate spacing. Calibrated so typical play
-      // (incl. launch from 0 after start/gate) yields ~15 s driving between
-      // checkpoints and ~15–16 s to the first gate. Everything else derives from this.
-      const CHECKPOINT_INTERVAL_SEGMENTS = 325;
+      // Single source of truth for gate spacing. Tuned so ~15 s elapses from
+      // race start to the first gate (and ~15 s between gates) at 320 km/h
+      // cruise including launch-from-0. Everything else derives from this.
+      const CHECKPOINT_INTERVAL_SEGMENTS = 275;
       const TRACK_TAIL_SEGMENTS = 25; // short finish pad after the last gate
       // Per-tier pixel budgets: High stays sharp on tablets; Medium/Low tighten fill rate.
       const TIER = {
@@ -2812,9 +2812,15 @@
       let goodFrameAccum = 0;
       let tierCooldown = 0;
       // After a step-up: watch real gaps; revert + lock if the higher tier is too heavy
-      let probation = null; // { prevId, baselineMed, ignoreSec, watchSec, elapsed }
-      let stepUpLockSec = 0; // remaining lock against retrying a failed step-up
+      let probation = null; // { prevId, nextId, baselineMed, ignoreSec, watchSec, elapsed }
+      // Escalating per-tier backoff; failedTier id is NEVER cleared when the timer ends
+      let stepUpLockSec = 0;
       let stepUpLockTierId = null;
+      let stepUpFailCount = { medium: 0, high: 0 };
+      // Only allow a step-up probe at race start or right after a quiz resume
+      let stepUpOpportunity = false;
+      // EMA of short gaps ≈ display / paced refresh interval (not inflated by jank)
+      let estRefreshMs = 1000 / 60;
       let pendingTierResize = false;
       let hudLastTs = 0;
       let hudCache = { stars: -1, cp: "", pct: -1, speed: -1, combo: -1 };
@@ -2881,6 +2887,17 @@
         }
       }
 
+      function resetStepUpBackoff() {
+        // Only on new browser session or a real viewport resize — not each race
+        stepUpFailCount = { medium: 0, high: 0 };
+        stepUpLockSec = 0;
+        stepUpLockTierId = null;
+      }
+
+      function openStepUpOpportunity() {
+        stepUpOpportunity = true;
+      }
+
       function resetAdaptive() {
         frameGapCount = 0;
         frameGapIdx = 0;
@@ -2889,8 +2906,8 @@
         goodFrameAccum = 0;
         tierCooldown = 1.2;
         probation = null;
-        // Keep any active step-up lock across races so a failed High does not
-        // immediately get retried on the next start.
+        // Keep fail counts / locks across races; allow one probe window at race start
+        openStepUpOpportunity();
         const locked = lockedTierFromMode();
         // Auto resumes at the last settled tier (Medium default) so weak devices
         // do not spend the opening stretch stuck on High.
@@ -2900,7 +2917,7 @@
 
       function medianGapMs() {
         const n = frameGapCount;
-        if (n <= 0) return 16.7;
+        if (n <= 0) return estRefreshMs;
         for (let i = 0; i < n; i++) medianScratch[i] = frameGapBuf[i];
         // In-place insertion sort into fixed scratch (no per-sample allocations)
         for (let i = 1; i < n; i++) {
@@ -2921,6 +2938,11 @@
         lastPaintTs = 0;
       }
 
+      function paintTargetMs() {
+        // Detected display / paced refresh (EMA of short gaps), clamped to 48–120 Hz
+        return Math.max(1000 / 120, Math.min(1000 / 48, estRefreshMs));
+      }
+
       function stepDownTier() {
         if (qualityTier.id === "high") applyTier(TIER.medium);
         else if (qualityTier.id === "medium") applyTier(TIER.low);
@@ -2933,7 +2955,18 @@
       }
 
       function beginStepUpProbation(nextTier, baselineMed) {
-        if (stepUpLockSec > 0 && stepUpLockTierId === nextTier.id) return;
+        if (!stepUpOpportunity) return;
+        if (stepUpFailCount[nextTier.id] >= 3) {
+          stepUpOpportunity = false; // permanently blocked this session
+          return;
+        }
+        if (stepUpLockSec > 0 && stepUpLockTierId === nextTier.id) {
+          // Quiz/start opened a window while still locked — wait for a later resume
+          // after the lock ends (avoids probing mid-drive when the timer elapses).
+          stepUpOpportunity = false;
+          return;
+        }
+        stepUpOpportunity = false; // consume — next probe waits for quiz resume / new race
         const prevId = qualityTier.id;
         // Do not persist until probation proves the higher tier is sustainable
         applyTier(nextTier, { persist: false });
@@ -2954,11 +2987,13 @@
       function failProbation() {
         const prev = TIER[probation.prevId] || TIER.medium;
         const failedId = probation.nextId;
-        // Escalate lock if the same higher tier failed recently
-        const escalate = stepUpLockTierId === failedId;
+        const n = (stepUpFailCount[failedId] || 0) + 1;
+        stepUpFailCount[failedId] = n;
         stepUpLockTierId = failedId;
-        // Long backoff so a fill-rate-bound device does not flicker probing up
-        stepUpLockSec = escalate ? 70 : 45;
+        // 45s → 120s → rest of session (id kept when timer elapses so escalate works)
+        if (n >= 3) stepUpLockSec = 1e9;
+        else if (n === 2) stepUpLockSec = 120;
+        else stepUpLockSec = 45;
         probation = null;
         applyTier(prev, { persist: true });
         badFrameAccum = 0;
@@ -2970,6 +3005,12 @@
       function passProbation() {
         // Higher tier held — now remember it for the next race
         persistAutoTier(qualityTier.id);
+        // Successful climb clears that tier's fail streak
+        if (stepUpFailCount[qualityTier.id] != null) stepUpFailCount[qualityTier.id] = 0;
+        if (stepUpLockTierId === qualityTier.id) {
+          stepUpLockTierId = null;
+          stepUpLockSec = 0;
+        }
         probation = null;
         badFrameAccum = 0;
         goodFrameAccum = 0;
@@ -2979,9 +3020,9 @@
 
       function notePaintSample(nowMs, wallDtSec) {
         // Use actual painted-frame intervals (rAF delivery → next paint). This
-        // includes raster/GPU cost that JS render() timing misses. With pacing we
-        // target ~60 fps paints (~16.7 ms) even on 120 Hz displays, so a healthy
-        // device sits near 16–18 ms and a fill-rate-bound tablet sits at 30–50 ms.
+        // includes raster/GPU cost that JS render() timing misses. Thresholds are
+        // relative to the detected display/paced refresh so 50 Hz and slightly
+        // irregular 60 Hz devices can still climb, while janky tablets step down.
         if (paused || settleFrames > 0) {
           lastPaintTs = 0;
           return;
@@ -2993,6 +3034,11 @@
             frameGapBuf[frameGapIdx % frameGapBuf.length] = gap;
             frameGapIdx += 1;
             if (frameGapCount < frameGapBuf.length) frameGapCount += 1;
+            // Refresh estimate: only learn from short "tick-like" gaps so load
+            // (30–50 ms) cannot inflate the target and block step-down.
+            if (gap >= 7 && gap <= 22) {
+              estRefreshMs = estRefreshMs * 0.9 + gap * 0.1;
+            }
           }
         }
         lastPaintTs = nowMs;
@@ -3001,7 +3047,8 @@
 
         if (stepUpLockSec > 0) {
           stepUpLockSec = Math.max(0, stepUpLockSec - wallDtSec);
-          if (stepUpLockSec <= 0) stepUpLockTierId = null;
+          // Intentionally keep stepUpLockTierId when the timer hits 0 so the next
+          // failure against the same tier still escalates the backoff.
         }
 
         // Probation: after stepping up, immediately revert if gaps degrade
@@ -3010,9 +3057,10 @@
           if (probation.elapsed < probation.ignoreSec) return;
           if (frameGapCount < 20) return;
           const med = medianGapMs();
+          const target = paintTargetMs();
           const degrade =
-            med > 24 ||
-            med > Math.max(20, probation.baselineMed * 1.25);
+            med > Math.max(target * 1.55, 24) ||
+            med > Math.max(target * 1.25, probation.baselineMed * 1.25);
           if (degrade) {
             failProbation();
             return;
@@ -3030,17 +3078,17 @@
         if (frameGapCount < 40) return;
 
         const med = medianGapMs();
-        // Paced target ≈ 16.7 ms. Step down when paints fall clearly behind;
-        // step up only when firmly at the paced cadence (not merely "almost").
-        if (med > 22) {
+        const target = paintTargetMs();
+        // Step down on genuine slowness vs the detected refresh cadence
+        if (med > Math.max(target * 1.45, 22)) {
           badFrameAccum += wallDtSec;
           goodFrameAccum = 0;
           if (badFrameAccum >= 1.1) stepDownTier();
-        } else if (med < 17.2) {
-          // Truly keeping up with paced ~60 fps — try a higher tier (with probation)
+        } else if (med < target * 1.2) {
+          // Within tolerance of refresh — may try a higher tier (gated + probation)
           goodFrameAccum += wallDtSec;
           badFrameAccum = 0;
-          if (goodFrameAccum >= 7) {
+          if (goodFrameAccum >= 5.5) {
             if (qualityTier.id === "low") beginStepUpProbation(TIER.medium, med);
             else if (qualityTier.id === "medium") beginStepUpProbation(TIER.high, med);
             else goodFrameAccum = 0;
@@ -3120,11 +3168,16 @@
         ) {
           return;
         }
+        const sizeChanged =
+          lastResizeCssW > 0 &&
+          (Math.abs(cssW - lastResizeCssW) > 2 || Math.abs(cssH - lastResizeCssH) > 2);
         lastResizeCssW = cssW;
         lastResizeCssH = cssH;
         lastResizeTierId = tierId;
         viewW = cssW;
         viewH = cssH;
+        // Orientation / real resize: allow probing High/Medium again this session
+        if (sizeChanged) resetStepUpBackoff();
 
         const dprCap = Math.min(window.devicePixelRatio || 1, 2);
         let scale = dprCap;
@@ -4082,8 +4135,8 @@
               settleFrames = 4;
               paused = false;
               pausedNeedsDraw = true;
-              // Keep Auto step-up/down accumulators across checkpoints so a smooth
-              // device can climb tiers within one race (settleFrames still skips launch spikes).
+              // Prefer any Auto step-up probe right after a quiz (less visible than mid-drive)
+              openStepUpOpportunity();
               updateHUD(true);
             }
           }, 1150);
@@ -4221,10 +4274,14 @@
           pixels: canvas.width * canvas.height,
           drawDist: qualityTier.drawDist,
           medianGapMs: +medianGapMs().toFixed(2),
+          paintTargetMs: +paintTargetMs().toFixed(2),
           goodAccum: +goodFrameAccum.toFixed(2),
           badAccum: +badFrameAccum.toFixed(2),
           cooldown: +tierCooldown.toFixed(2),
           stepUpLockSec: +stepUpLockSec.toFixed(2),
+          stepUpLockTier: stepUpLockTierId,
+          stepUpFails: { ...stepUpFailCount },
+          stepUpOpportunity,
           probation: probation ? probation.nextId : null,
           samples: frameGapCount
         };
