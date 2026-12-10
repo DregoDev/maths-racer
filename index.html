@@ -21,7 +21,6 @@
       --accent-blue-dark: #0284c7;
       --accent-red: #f87171;
       --accent-red-dark: #b91c1c;
-      --accent-purple: #c084fc;
       --radius-lg: 20px;
       --radius-md: 14px;
       --radius-sm: 10px;
@@ -587,6 +586,17 @@
       backdrop-filter: blur(4px);
     }
 
+    /* Medium/Low quality: drop expensive blurs and progress transitions */
+    body.perf-lite .hud-pill,
+    body.perf-lite .overlay {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+
+    body.perf-lite .progress-fill {
+      transition: none;
+    }
+
     .speedo-value {
       font-variant-numeric: tabular-nums;
       color: var(--accent-gold);
@@ -1065,7 +1075,7 @@
               aria-label="New racer nickname"
               required
             />
-            <button type="submit" class="btn btn-green" id="btn-create-racer">Create Racer</button>
+            <button type="submit" class="btn btn-green">Create Racer</button>
           </form>
           <div id="profile-list" class="profile-list" role="list"></div>
         </div>
@@ -1411,10 +1421,8 @@
     const Storage = (() => {
       const STORAGE_KEY = "maths_racer_v1";
       let memoryFallback = null;
-      let storageAvailable = true;
 
       function notifyUnavailable(msg) {
-        storageAvailable = false;
         const banner = document.getElementById("storage-banner");
         if (banner) {
           banner.textContent = msg;
@@ -1442,12 +1450,22 @@
         const cleanPayload = {
           version: 1,
           activeIndex: typeof dataObj.activeIndex === "number" ? dataObj.activeIndex : -1,
-          settings: {
-            speechMuted: Boolean(dataObj.settings && dataObj.settings.speechMuted),
-            sfxEnabled: !(dataObj.settings && dataObj.settings.sfxEnabled === false),
-            hapticsEnabled: !(dataObj.settings && dataObj.settings.hapticsEnabled === false),
-            highQuality: !(dataObj.settings && dataObj.settings.highQuality === false)
-          },
+          settings: (() => {
+            const src = dataObj.settings && typeof dataObj.settings === "object" ? dataObj.settings : {};
+            let qualityMode = typeof src.qualityMode === "string" ? src.qualityMode.toLowerCase() : "";
+            if (qualityMode !== "auto" && qualityMode !== "high" && qualityMode !== "low") {
+              // Legacy saves only had highQuality boolean
+              qualityMode = src.highQuality === false ? "low" : "auto";
+            }
+            return {
+              speechMuted: Boolean(src.speechMuted),
+              sfxEnabled: src.sfxEnabled !== false,
+              hapticsEnabled: src.hapticsEnabled !== false,
+              qualityMode,
+              // Keep writing highQuality so older builds / backup tools still understand the save
+              highQuality: qualityMode !== "low"
+            };
+          })(),
           profiles: Array.isArray(dataObj.profiles)
             ? dataObj.profiles.map(entry => {
                 const pl = (entry && entry.player && typeof entry.player === "object") ? entry.player : {};
@@ -1493,8 +1511,6 @@
       }
 
       return {
-        STORAGE_KEY,
-        isAvailable: () => storageAvailable,
         loadRaw,
         saveRaw
       };
@@ -1537,6 +1553,7 @@
           speechMuted: false,
           sfxEnabled: true,
           hapticsEnabled: true,
+          qualityMode: "auto",
           highQuality: true
         },
         profiles: []
@@ -1680,7 +1697,14 @@
             state.settings.speechMuted = Boolean(raw.settings.speechMuted);
             state.settings.sfxEnabled = raw.settings.sfxEnabled !== false;
             state.settings.hapticsEnabled = raw.settings.hapticsEnabled !== false;
-            state.settings.highQuality = raw.settings.highQuality !== false;
+            let mode = typeof raw.settings.qualityMode === "string"
+              ? raw.settings.qualityMode.toLowerCase()
+              : "";
+            if (mode !== "auto" && mode !== "high" && mode !== "low") {
+              mode = raw.settings.highQuality === false ? "low" : "auto";
+            }
+            state.settings.qualityMode = mode;
+            state.settings.highQuality = mode !== "low";
           }
         } else {
           state.profiles = [];
@@ -1709,10 +1733,34 @@
       }
 
       function updateSetting(key, val) {
+        if (!(key in state.settings) && key !== "qualityMode") return;
+        if (key === "qualityMode") {
+          const mode = String(val || "").toLowerCase();
+          if (mode !== "auto" && mode !== "high" && mode !== "low") return;
+          state.settings.qualityMode = mode;
+          state.settings.highQuality = mode !== "low";
+          persist();
+          return;
+        }
+        if (key === "highQuality") {
+          // Legacy callers: map boolean onto qualityMode while keeping highQuality in sync
+          state.settings.qualityMode = val ? "high" : "low";
+          state.settings.highQuality = Boolean(val);
+          persist();
+          return;
+        }
         if (key in state.settings) {
           state.settings[key] = Boolean(val);
           persist();
         }
+      }
+
+      function cycleQualityMode() {
+        const order = ["auto", "high", "low"];
+        const cur = state.settings.qualityMode || "auto";
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        updateSetting("qualityMode", next);
+        return next;
       }
 
       function selectProfile(idx) {
@@ -1897,6 +1945,7 @@
         getAll,
         getSettings,
         updateSetting,
+        cycleQualityMode,
         selectProfile,
         addProfile,
         deleteProfile,
@@ -2629,8 +2678,7 @@
         checkpointGate,
         correctAnswer,
         wrongAnswer,
-        victoryFanfare,
-        vibrate
+        victoryFanfare
       };
     })();
 
@@ -2639,7 +2687,7 @@
     ===================================================================== */
     const Race = (() => {
       const canvas = document.getElementById("race-canvas");
-      const ctx = canvas.getContext("2d");
+      const ctx = canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d");
 
       const SEGMENT_LENGTH = 200;
       const ROAD_HALF_WIDTH = 1000;
@@ -2648,7 +2696,20 @@
       const MAX_SPEED_KMH = 400;
       const CRUISE_SPEED_KMH = 320;
       const TOTAL_CHECKPOINTS = 5;
-      const CHECKPOINT_INTERVAL_SEGMENTS = 95;
+      // Single source of truth for gate spacing. Tuned so ~15 s elapses from
+      // race start to the first gate (and ~15 s between gates) at 320 km/h
+      // cruise including launch-from-0. Everything else derives from this.
+      const CHECKPOINT_INTERVAL_SEGMENTS = 275;
+      const TRACK_TAIL_SEGMENTS = 25; // short finish pad after the last gate
+      // Per-tier pixel budgets: High stays sharp on tablets; Medium/Low tighten fill rate.
+      const TIER = {
+        high: { id: "high", drawDist: 115, minCssScale: 1.0, maxPixels: 2800000, smoke: 48, lines: 40, sparkles: 10, props: true, hills: true, groundStride: 1, lite: false },
+        medium: { id: "medium", drawDist: 80, minCssScale: 0.9, maxPixels: 1400000, smoke: 24, lines: 20, sparkles: 6, props: true, hills: true, groundStride: 2, lite: true },
+        low: { id: "low", drawDist: 55, minCssScale: 0.9, maxPixels: 1000000, smoke: 12, lines: 10, sparkles: 3, props: false, hills: false, groundStride: 2, lite: true }
+      };
+      const AUTO_TIER_KEY = "maths_racer_v1_auto_tier";
+      const HILL_PERIOD = (Math.PI * 2) / 0.008; // seamless period for sin(x * 0.008)
+      const DEBUG_PERF = /(?:\?|&)debug=1(?:&|$)/.test(String(window.location && window.location.search || ""));
 
       const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -2668,9 +2729,25 @@
         active: false, x: 0, y: 0, vx: 0, vy: 0, color: "#facc15", life: 0, maxLife: 0.5
       }));
 
+      // Pooled projection objects (2 per segment index slot)
+      const PROJ_POOL_SIZE = 260;
+      const projPool = Array.from({ length: PROJ_POOL_SIZE }, () => ({ x: 0, y: 0, w: 0, scale: 0 }));
+      const SMOKE_FILL = [
+        "rgba(226,232,240,0.00)", "rgba(226,232,240,0.05)", "rgba(226,232,240,0.10)",
+        "rgba(226,232,240,0.15)", "rgba(226,232,240,0.20)", "rgba(226,232,240,0.25)",
+        "rgba(226,232,240,0.30)", "rgba(226,232,240,0.35)", "rgba(226,232,240,0.40)",
+        "rgba(226,232,240,0.45)", "rgba(226,232,240,0.50)", "rgba(226,232,240,0.55)"
+      ];
+      const LINE_STROKE = [
+        "rgba(255,255,255,0.00)", "rgba(255,255,255,0.08)", "rgba(255,255,255,0.16)",
+        "rgba(255,255,255,0.24)", "rgba(255,255,255,0.32)", "rgba(255,255,255,0.40)",
+        "rgba(255,255,255,0.48)", "rgba(255,255,255,0.56)", "rgba(255,255,255,0.64)",
+        "rgba(255,255,255,0.72)", "rgba(255,255,255,0.80)", "rgba(255,255,255,0.88)"
+      ];
+      const LANE_WHITE = "rgba(255,255,255,0.7)";
+
       let segments = [];
       let totalSegments = 0;
-      let trackLength = 0;
 
       // Race runtime state
       let running = false;
@@ -2713,18 +2790,412 @@
       let activeQuestion = null;
       let usedQuestionKeys = new Set();
 
-      // View metrics
+      // View metrics + adaptive quality
       let viewW = 800;
       let viewH = 450;
+      let qualityTier = TIER.high;
+      let activeCarPaint = Profiles.CAR_PAINTS[0];
+      let skyCache = null;
+      let skyCacheKey = "";
+      let hillsCache = null;
+      let hillsTileCssW = 0;
+      let lastResizeCssW = 0;
+      let lastResizeCssH = 0;
+      let lastResizeTierId = "";
+      // Painted-frame interval buffer (ms between real paints — includes raster/GPU cost)
+      let frameGapBuf = new Float64Array(90);
+      let medianScratch = new Float64Array(90);
+      let frameGapCount = 0;
+      let frameGapIdx = 0;
+      let lastPaintTs = 0;
+      let badFrameAccum = 0;
+      let goodFrameAccum = 0;
+      let tierCooldown = 0;
+      // After a step-up: watch real gaps; revert + lock if the higher tier is too heavy
+      let probation = null; // { prevId, nextId, baselineMed, ignoreSec, watchSec, elapsed }
+      // Escalating per-tier backoff; failedTier id is NEVER cleared when the timer ends
+      let stepUpLockSec = 0;
+      let stepUpLockTierId = null;
+      let stepUpFailCount = { medium: 0, high: 0 };
+      // Only allow a step-up probe at race start or right after a quiz resume
+      let stepUpOpportunity = false;
+      // EMA of short gaps ≈ display / paced refresh interval (not inflated by jank)
+      let estRefreshMs = 1000 / 60;
+      let pendingTierResize = false;
+      let hudLastTs = 0;
+      let hudCache = { stars: -1, cp: "", pct: -1, speed: -1, combo: -1 };
+      let pausedNeedsDraw = true;
+      let rememberedAutoTierId = "medium";
+      try {
+        const stored = window.sessionStorage && sessionStorage.getItem(AUTO_TIER_KEY);
+        if (stored === "high" || stored === "medium" || stored === "low") rememberedAutoTierId = stored;
+      } catch (err) { /* private mode */ }
+
+      function qualityMode() {
+        const s = Profiles.getSettings();
+        const mode = s.qualityMode;
+        if (mode === "high" || mode === "low" || mode === "auto") return mode;
+        return s.highQuality === false ? "low" : "auto";
+      }
+
+      function persistAutoTier(tierId) {
+        rememberedAutoTierId = tierId;
+        try {
+          if (window.sessionStorage) sessionStorage.setItem(AUTO_TIER_KEY, tierId);
+        } catch (err) { /* ignore */ }
+      }
+
+      function applyTier(tier, opts) {
+        const persist = !opts || opts.persist !== false;
+        const changed = !qualityTier || qualityTier.id !== tier.id;
+        qualityTier = tier;
+        document.body.classList.toggle("perf-lite", !!tier.lite);
+        document.body.dataset.qualityTier = tier.id;
+        document.body.dataset.qualityMode = qualityMode();
+        // Only persist settled Auto tiers (skip while a step-up is on probation)
+        if (persist && qualityMode() === "auto") persistAutoTier(tier.id);
+        if (changed && running) {
+          // Defer resize to the start of the next paint so we never clear mid-frame
+          pendingTierResize = true;
+        }
+      }
+
+      function lockedTierFromMode() {
+        const mode = qualityMode();
+        if (mode === "high") return TIER.high;
+        if (mode === "low") return TIER.low;
+        return null;
+      }
+
+      function rememberedAutoTier() {
+        try {
+          const stored = window.sessionStorage && sessionStorage.getItem(AUTO_TIER_KEY);
+          if (stored === "high" || stored === "medium" || stored === "low") {
+            rememberedAutoTierId = stored;
+          }
+        } catch (err) { /* ignore */ }
+        return TIER[rememberedAutoTierId] || TIER.medium;
+      }
+
+      function syncTierFromSettings() {
+        const locked = lockedTierFromMode();
+        applyTier(locked || rememberedAutoTier());
+        if (running) {
+          pendingTierResize = false;
+          lastResizeTierId = "";
+          resizeCanvas();
+        }
+      }
+
+      function resetStepUpBackoff() {
+        // Only on new browser session or a real viewport resize — not each race
+        stepUpFailCount = { medium: 0, high: 0 };
+        stepUpLockSec = 0;
+        stepUpLockTierId = null;
+      }
+
+      function openStepUpOpportunity() {
+        stepUpOpportunity = true;
+      }
+
+      function resetAdaptive() {
+        frameGapCount = 0;
+        frameGapIdx = 0;
+        lastPaintTs = 0;
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 1.2;
+        probation = null;
+        // Keep fail counts / locks across races; allow one probe window at race start
+        openStepUpOpportunity();
+        const locked = lockedTierFromMode();
+        // Auto resumes at the last settled tier (Medium default) so weak devices
+        // do not spend the opening stretch stuck on High.
+        applyTier(locked || rememberedAutoTier());
+        pendingTierResize = false;
+      }
+
+      function medianGapMs() {
+        const n = frameGapCount;
+        if (n <= 0) return estRefreshMs;
+        for (let i = 0; i < n; i++) medianScratch[i] = frameGapBuf[i];
+        // In-place insertion sort into fixed scratch (no per-sample allocations)
+        for (let i = 1; i < n; i++) {
+          const v = medianScratch[i];
+          let j = i - 1;
+          while (j >= 0 && medianScratch[j] > v) {
+            medianScratch[j + 1] = medianScratch[j];
+            j -= 1;
+          }
+          medianScratch[j + 1] = v;
+        }
+        return medianScratch[(n - 1) >> 1];
+      }
+
+      function clearGapWindow() {
+        frameGapCount = 0;
+        frameGapIdx = 0;
+        lastPaintTs = 0;
+      }
+
+      function paintTargetMs() {
+        // Detected display / paced refresh (EMA of short gaps), clamped to 48–120 Hz
+        return Math.max(1000 / 120, Math.min(1000 / 48, estRefreshMs));
+      }
+
+      function stepDownTier() {
+        if (qualityTier.id === "high") applyTier(TIER.medium);
+        else if (qualityTier.id === "medium") applyTier(TIER.low);
+        else return false;
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 2.5;
+        clearGapWindow();
+        return true;
+      }
+
+      function beginStepUpProbation(nextTier, baselineMed) {
+        if (!stepUpOpportunity) return;
+        if (stepUpFailCount[nextTier.id] >= 3) {
+          stepUpOpportunity = false; // permanently blocked this session
+          return;
+        }
+        if (stepUpLockSec > 0 && stepUpLockTierId === nextTier.id) {
+          // Quiz/start opened a window while still locked — wait for a later resume
+          // after the lock ends (avoids probing mid-drive when the timer elapses).
+          stepUpOpportunity = false;
+          return;
+        }
+        stepUpOpportunity = false; // consume — next probe waits for quiz resume / new race
+        const prevId = qualityTier.id;
+        // Do not persist until probation proves the higher tier is sustainable
+        applyTier(nextTier, { persist: false });
+        probation = {
+          prevId,
+          nextId: nextTier.id,
+          baselineMed,
+          ignoreSec: 0.5, // skip resize/settle noise
+          watchSec: 2.0,
+          elapsed: 0
+        };
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 0;
+        clearGapWindow();
+      }
+
+      function failProbation() {
+        const prev = TIER[probation.prevId] || TIER.medium;
+        const failedId = probation.nextId;
+        const n = (stepUpFailCount[failedId] || 0) + 1;
+        stepUpFailCount[failedId] = n;
+        stepUpLockTierId = failedId;
+        // 45s → 120s → rest of session (id kept when timer elapses so escalate works)
+        if (n >= 3) stepUpLockSec = 1e9;
+        else if (n === 2) stepUpLockSec = 120;
+        else stepUpLockSec = 45;
+        probation = null;
+        applyTier(prev, { persist: true });
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 4;
+        clearGapWindow();
+      }
+
+      function passProbation() {
+        // Higher tier held — now remember it for the next race
+        persistAutoTier(qualityTier.id);
+        // Successful climb clears that tier's fail streak
+        if (stepUpFailCount[qualityTier.id] != null) stepUpFailCount[qualityTier.id] = 0;
+        if (stepUpLockTierId === qualityTier.id) {
+          stepUpLockTierId = null;
+          stepUpLockSec = 0;
+        }
+        probation = null;
+        badFrameAccum = 0;
+        goodFrameAccum = 0;
+        tierCooldown = 3;
+        clearGapWindow();
+      }
+
+      function notePaintSample(nowMs, wallDtSec) {
+        // Use actual painted-frame intervals (rAF delivery → next paint). This
+        // includes raster/GPU cost that JS render() timing misses. Thresholds are
+        // relative to the detected display/paced refresh so 50 Hz and slightly
+        // irregular 60 Hz devices can still climb, while janky tablets step down.
+        if (paused || settleFrames > 0) {
+          lastPaintTs = 0;
+          return;
+        }
+        if (lastPaintTs > 0) {
+          const gap = nowMs - lastPaintTs;
+          // Ignore tab-switch / quiz stalls
+          if (gap > 0 && gap < 100) {
+            frameGapBuf[frameGapIdx % frameGapBuf.length] = gap;
+            frameGapIdx += 1;
+            if (frameGapCount < frameGapBuf.length) frameGapCount += 1;
+            // Refresh estimate: only learn from short "tick-like" gaps so load
+            // (30–50 ms) cannot inflate the target and block step-down.
+            if (gap >= 7 && gap <= 22) {
+              estRefreshMs = estRefreshMs * 0.9 + gap * 0.1;
+            }
+          }
+        }
+        lastPaintTs = nowMs;
+
+        if (qualityMode() !== "auto") return;
+
+        if (stepUpLockSec > 0) {
+          stepUpLockSec = Math.max(0, stepUpLockSec - wallDtSec);
+          // Intentionally keep stepUpLockTierId when the timer hits 0 so the next
+          // failure against the same tier still escalates the backoff.
+        }
+
+        // Probation: after stepping up, immediately revert if gaps degrade
+        if (probation) {
+          probation.elapsed += wallDtSec;
+          if (probation.elapsed < probation.ignoreSec) return;
+          if (frameGapCount < 20) return;
+          const med = medianGapMs();
+          const target = paintTargetMs();
+          const degrade =
+            med > Math.max(target * 1.55, 24) ||
+            med > Math.max(target * 1.25, probation.baselineMed * 1.25);
+          if (degrade) {
+            failProbation();
+            return;
+          }
+          if (probation.elapsed >= probation.ignoreSec + probation.watchSec) {
+            passProbation();
+          }
+          return;
+        }
+
+        if (tierCooldown > 0) {
+          tierCooldown -= wallDtSec;
+          return;
+        }
+        if (frameGapCount < 40) return;
+
+        const med = medianGapMs();
+        const target = paintTargetMs();
+        // Step down on genuine slowness vs the detected refresh cadence
+        if (med > Math.max(target * 1.45, 22)) {
+          badFrameAccum += wallDtSec;
+          goodFrameAccum = 0;
+          if (badFrameAccum >= 1.1) stepDownTier();
+        } else if (med < target * 1.2) {
+          // Within tolerance of refresh — may try a higher tier (gated + probation)
+          goodFrameAccum += wallDtSec;
+          badFrameAccum = 0;
+          if (goodFrameAccum >= 5.5) {
+            if (qualityTier.id === "low") beginStepUpProbation(TIER.medium, med);
+            else if (qualityTier.id === "medium") beginStepUpProbation(TIER.high, med);
+            else goodFrameAccum = 0;
+          }
+        } else {
+          badFrameAccum = Math.max(0, badFrameAccum - wallDtSec * 0.5);
+          goodFrameAccum = Math.max(0, goodFrameAccum - wallDtSec * 0.3);
+        }
+      }
+
+      function invalidateSkyCache() {
+        skyCacheKey = "";
+      }
+
+      function ensureSkyCache() {
+        const bw = canvas.width;
+        const bh = canvas.height;
+        const key = `${worldCfg.id}|${bw}x${bh}|${qualityTier.hills ? 1 : 0}|${worldCfg.skyTop}`;
+        if (skyCache && skyCacheKey === key) return;
+
+        const skyH = Math.max(1, Math.ceil(bh * 0.52));
+        if (!skyCache) skyCache = document.createElement("canvas");
+        skyCache.width = Math.max(1, bw);
+        skyCache.height = skyH;
+        const sctx = skyCache.getContext("2d", { alpha: false }) || skyCache.getContext("2d");
+        const skyGrad = sctx.createLinearGradient(0, 0, 0, skyH);
+        skyGrad.addColorStop(0, worldCfg.skyTop);
+        skyGrad.addColorStop(1, worldCfg.skyBottom);
+        sctx.fillStyle = skyGrad;
+        sctx.fillRect(0, 0, skyCache.width, skyH);
+
+        // Seamless hills strip at backing resolution (space stars are drawn live like main).
+        if (!hillsCache) hillsCache = document.createElement("canvas");
+        const scaleY = bh / Math.max(1, viewH);
+        const scaleX = bw / Math.max(1, viewW);
+        const tileCss = Math.max(1, Math.round(HILL_PERIOD));
+        hillsTileCssW = tileCss;
+        const tilePx = Math.max(1, Math.round(tileCss * scaleX));
+        // Height covers from horizon-up peaks (max ~66 CSS px) down to horizon
+        const hillCssH = 70;
+        const hillPxH = Math.max(1, Math.ceil(hillCssH * scaleY));
+        hillsCache.width = tilePx;
+        hillsCache.height = hillPxH;
+        const hctx = hillsCache.getContext("2d");
+        hctx.clearRect(0, 0, tilePx, hillPxH);
+
+        if (qualityTier.hills && worldCfg.id !== "space") {
+          hctx.fillStyle = "rgba(15, 23, 42, 0.16)";
+          hctx.beginPath();
+          // Closed strip with matching end heights so tiled draws have no vertical seam
+          const hhAt = (cssX) => Math.sin(cssX * 0.008) * 28 + 38;
+          hctx.moveTo(0, hillPxH);
+          hctx.lineTo(0, hillPxH - hhAt(0) * scaleY);
+          const step = Math.max(8, Math.round(40 * scaleX));
+          for (let x = step; x < tilePx; x += step) {
+            const cssX = x / scaleX;
+            hctx.lineTo(x, hillPxH - hhAt(cssX) * scaleY);
+          }
+          hctx.lineTo(tilePx, hillPxH - hhAt(tileCss) * scaleY);
+          hctx.lineTo(tilePx, hillPxH);
+          hctx.closePath();
+          hctx.fill();
+        }
+        skyCacheKey = key;
+      }
 
       function resizeCanvas() {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const rect = canvas.getBoundingClientRect();
-        viewW = Math.max(300, rect.width || window.innerWidth);
-        viewH = Math.max(200, rect.height || window.innerHeight);
-        canvas.width = Math.floor(viewW * dpr);
-        canvas.height = Math.floor(viewH * dpr);
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const cssW = Math.max(300, rect.width || window.innerWidth);
+        const cssH = Math.max(200, rect.height || window.innerHeight);
+        const tierId = qualityTier.id;
+        if (
+          cssW === lastResizeCssW &&
+          cssH === lastResizeCssH &&
+          tierId === lastResizeTierId &&
+          canvas.width > 0
+        ) {
+          return;
+        }
+        const sizeChanged =
+          lastResizeCssW > 0 &&
+          (Math.abs(cssW - lastResizeCssW) > 2 || Math.abs(cssH - lastResizeCssH) > 2);
+        lastResizeCssW = cssW;
+        lastResizeCssH = cssH;
+        lastResizeTierId = tierId;
+        viewW = cssW;
+        viewH = cssH;
+        // Orientation / real resize: allow probing High/Medium again this session
+        if (sizeChanged) resetStepUpBackoff();
+
+        const dprCap = Math.min(window.devicePixelRatio || 1, 2);
+        let scale = dprCap;
+        const rawPixels = viewW * viewH * scale * scale;
+        if (rawPixels > qualityTier.maxPixels) {
+          scale *= Math.sqrt(qualityTier.maxPixels / rawPixels);
+        }
+        // Keep at least minCssScale canvas pixels per CSS pixel (Low ≈ 0.9)
+        scale = Math.max(qualityTier.minCssScale, Math.min(dprCap, scale));
+
+        const bw = Math.max(1, Math.floor(viewW * scale));
+        const bh = Math.max(1, Math.floor(viewH * scale));
+        if (canvas.width !== bw || canvas.height !== bh) {
+          canvas.width = bw;
+          canvas.height = bh;
+          invalidateSkyCache();
+        }
+        ctx.setTransform(bw / viewW, 0, 0, bh / viewH, 0, 0);
       }
 
       function clearPools() {
@@ -2772,8 +3243,7 @@
 
       function buildTrack(wIdx, lIdx) {
         segments = [];
-        totalSegments = CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS + 25;
-        trackLength = totalSegments * SEGMENT_LENGTH;
+        totalSegments = CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS + TRACK_TAIL_SEGMENTS;
 
         const difficulty = wIdx * 3 + lIdx;
 
@@ -2866,8 +3336,7 @@
       }
 
       function spawnSmoke(x, y) {
-        const highQ = Profiles.getSettings().highQuality;
-        const limit = reducedMotion ? 6 : (highQ ? MAX_SMOKE : 18);
+        const limit = reducedMotion ? 6 : qualityTier.smoke;
         let activeCount = 0;
         let slot = null;
         for (let i = 0; i < MAX_SMOKE; i++) {
@@ -2890,8 +3359,7 @@
       }
 
       function spawnSparkle(x, y) {
-        const highQ = Profiles.getSettings().highQuality;
-        const count = reducedMotion ? 3 : (highQ ? 10 : 5);
+        const count = reducedMotion ? 3 : qualityTier.sparkles;
         let spawned = 0;
         for (let i = 0; i < MAX_SPARKLES && spawned < count; i++) {
           const p = sparklePool[i];
@@ -2941,11 +3409,10 @@
         }
 
         // High-speed lines above 250 km/h
-        const highQ = Profiles.getSettings().highQuality;
         const speedFactor = speedKmh > 250 ? Math.min(1, (speedKmh - 250) / 150) : 0;
         const maxLines = reducedMotion
           ? Math.floor(speedFactor * 6)
-          : Math.floor(speedFactor * (highQ ? MAX_SPEED_LINES : 16));
+          : Math.floor(speedFactor * qualityTier.lines);
 
         let activeLines = 0;
         for (let i = 0; i < MAX_SPEED_LINES; i++) {
@@ -3088,14 +3555,15 @@
         updateHUD();
       }
 
-      function projectPoint(worldX, worldY, worldZ, camX, camY, camZ) {
+      function projectPointInto(out, worldX, worldY, worldZ, camX, camY, camZ) {
         const dz = Math.max(1, worldZ - camZ);
         const scale = CAMERA_DEPTH / dz;
         // Keep sub-pixel precision: Math.round near the camera caused horizon/road jitter
-        const screenX = (viewW / 2) + (scale * (worldX - camX) * viewW / 2);
-        const screenY = (viewH / 2) - (scale * (worldY - camY) * viewH / 2);
-        const screenW = scale * ROAD_HALF_WIDTH * viewW / 2;
-        return { x: screenX, y: screenY, w: screenW, scale };
+        out.x = (viewW / 2) + (scale * (worldX - camX) * viewW / 2);
+        out.y = (viewH / 2) - (scale * (worldY - camY) * viewH / 2);
+        out.w = scale * ROAD_HALF_WIDTH * viewW / 2;
+        out.scale = scale;
+        return out;
       }
 
       function drawPolygon(x1, y1, w1, x2, y2, w2, color) {
@@ -3316,50 +3784,53 @@
       }
 
       function render() {
-        const highQ = Profiles.getSettings().highQuality;
-        const drawDist = highQ ? 115 : 65;
+        const drawDist = qualityTier.drawDist;
+        ensureSkyCache();
 
         ctx.save();
         if (shakeIntensity > 0.2) {
           ctx.translate((Math.random() - 0.5) * shakeIntensity, (Math.random() - 0.5) * shakeIntensity);
         }
 
-        // Sky gradient
-        const skyGrad = ctx.createLinearGradient(0, 0, 0, viewH * 0.52);
-        skyGrad.addColorStop(0, worldCfg.skyTop);
-        skyGrad.addColorStop(1, worldCfg.skyBottom);
-        ctx.fillStyle = skyGrad;
-        ctx.fillRect(0, 0, viewW, viewH * 0.52);
+        // Cached sky (+ optional hills/stars strip with cheap parallax scroll)
+        const baseSegIdx = Math.floor(position / SEGMENT_LENGTH);
+        const segPercent = (position % SEGMENT_LENGTH) / SEGMENT_LENGTH;
+        const currentSeg = segments[Math.min(baseSegIdx, totalSegments - 1)];
+        const parallaxShift = ((currentSeg ? currentSeg.curve : 0) * 35);
+
+        if (skyCache) {
+          ctx.drawImage(skyCache, 0, 0, skyCache.width, skyCache.height, 0, 0, viewW, viewH * 0.52);
+        }
+        // Space stars: same live draw as main (top 44%, 0.4x parallax) — cheap and unclipped
+        if (worldCfg.id === "space") {
+          ctx.fillStyle = "#ffffff";
+          const starShift = parallaxShift * 0.4;
+          for (let s = 0; s < 26; s++) {
+            const sx = ((s * 97 - starShift) % viewW + viewW) % viewW;
+            const sy = (s * 43) % (viewH * 0.44);
+            ctx.fillRect(sx, sy, 2.5, 2.5);
+          }
+        } else if (hillsCache && hillsCache.width > 0 && qualityTier.hills) {
+          const shiftCss = parallaxShift;
+          const tileCss = Math.max(1, hillsTileCssW);
+          const sxCss = ((shiftCss % tileCss) + tileCss) % tileCss;
+          const destY = viewH * 0.5 - 70; // horizon baseline at viewH*0.5 (original)
+          const destH = 70;
+          // Draw two tiles so wrap is seamless even for left (negative) curves
+          for (let pass = 0; pass < 2; pass++) {
+            const destX = pass === 0 ? -sxCss : -sxCss + tileCss;
+            if (destX >= viewW || destX + tileCss <= 0) continue;
+            ctx.drawImage(
+              hillsCache,
+              0, 0, hillsCache.width, hillsCache.height,
+              destX, destY, tileCss, destH
+            );
+          }
+        }
 
         // Base ground fill below horizon so hill crests never expose sky gaps
         ctx.fillStyle = worldCfg.groundB;
         ctx.fillRect(0, viewH * 0.5, viewW, viewH * 0.5);
-
-        // Parallax distant hills / stars
-        const baseSegIdx = Math.floor(position / SEGMENT_LENGTH);
-        const segPercent = (position % SEGMENT_LENGTH) / SEGMENT_LENGTH;
-        const currentSeg = segments[Math.min(baseSegIdx, totalSegments - 1)];
-        const parallaxShift = ((currentSeg ? currentSeg.curve : 0) * 35) % viewW;
-
-        if (worldCfg.id === "space") {
-          ctx.fillStyle = "#ffffff";
-          for (let s = 0; s < 26; s++) {
-            const sx = ((s * 97 - parallaxShift * 0.4) % viewW + viewW) % viewW;
-            const sy = (s * 43) % (viewH * 0.44);
-            ctx.fillRect(sx, sy, 2.5, 2.5);
-          }
-        } else {
-          ctx.fillStyle = "rgba(15, 23, 42, 0.16)";
-          ctx.beginPath();
-          ctx.moveTo(0, viewH * 0.5);
-          for (let x = 0; x <= viewW + 80; x += 80) {
-            const h = Math.sin((x + parallaxShift) * 0.008) * 28 + 38;
-            ctx.lineTo(x, viewH * 0.5 - h);
-          }
-          ctx.lineTo(viewW, viewH * 0.5);
-          ctx.closePath();
-          ctx.fill();
-        }
 
         // Pseudo-3D Road Projection
         const currentY = currentSeg
@@ -3375,22 +3846,24 @@
           const segIdx = baseSegIdx + n;
           if (segIdx >= totalSegments) break;
           const seg = segments[segIdx];
-
-          const p1 = projectPoint(-xOffset, seg.p1.world.y, seg.p1.world.z, camX, camY, position);
-          const p2 = projectPoint(-xOffset - dx, seg.p2.world.y, seg.p2.world.z, camX, camY, position);
+          const p1 = projectPointInto(projPool[(n * 2) % PROJ_POOL_SIZE], -xOffset, seg.p1.world.y, seg.p1.world.z, camX, camY, position);
+          const p2 = projectPointInto(projPool[(n * 2 + 1) % PROJ_POOL_SIZE], -xOffset - dx, seg.p2.world.y, seg.p2.world.z, camX, camY, position);
 
           xOffset += dx;
           dx += seg.curve * 12;
 
-          seg.p1.screen = p1;
-          seg.p2.screen = p2;
+          // Copy pooled values into segment screen slots (stable for prop pass)
+          seg.p1.screen.x = p1.x; seg.p1.screen.y = p1.y; seg.p1.screen.w = p1.w; seg.p1.screen.scale = p1.scale;
+          seg.p2.screen.x = p2.x; seg.p2.screen.y = p2.y; seg.p2.screen.w = p2.w; seg.p2.screen.scale = p2.scale;
 
           if (p2.y >= maxY || p2.y >= p1.y) continue;
 
           const alt = Math.floor(segIdx / 2) % 2 === 0;
-          // Ground strip
-          ctx.fillStyle = alt ? worldCfg.groundA : worldCfg.groundB;
-          ctx.fillRect(0, p2.y, viewW, p1.y - p2.y + 1);
+          // Ground stripes give speed cues; High every segment, Medium/Low every other.
+          if ((segIdx % qualityTier.groundStride) === 0) {
+            ctx.fillStyle = alt ? worldCfg.groundA : worldCfg.groundB;
+            ctx.fillRect(0, p2.y, viewW, p1.y - p2.y + 1);
+          }
 
           // Rumble strips
           drawPolygon(
@@ -3406,13 +3879,12 @@
             alt ? worldCfg.roadA : worldCfg.roadB
           );
 
-          // Lane dividers (3 lanes)
+          // Lane dividers stay in every tier (cheap; kids need the steering guide)
           if (alt) {
-            ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
             const lw1 = Math.max(1.5, p1.w * 0.025);
             const lw2 = Math.max(1, p2.w * 0.025);
-            drawPolygon(p1.x - p1.w * 0.34, p1.y, lw1, p2.x - p2.w * 0.34, p2.y, lw2, "rgba(255,255,255,0.7)");
-            drawPolygon(p1.x + p1.w * 0.34, p1.y, lw1, p2.x + p2.w * 0.34, p2.y, lw2, "rgba(255,255,255,0.7)");
+            drawPolygon(p1.x - p1.w * 0.34, p1.y, lw1, p2.x - p2.w * 0.34, p2.y, lw2, LANE_WHITE);
+            drawPolygon(p1.x + p1.w * 0.34, p1.y, lw1, p2.x + p2.w * 0.34, p2.y, lw2, LANE_WHITE);
           }
 
           maxY = p2.y;
@@ -3426,7 +3898,7 @@
           const scr = seg.p1.screen;
           if (!scr || scr.w <= 0 || scr.y > viewH * 1.15 || scr.y < viewH * 0.42) continue;
 
-          if (seg.propSide !== 0) {
+          if (qualityTier.props && seg.propSide !== 0) {
             const px = scr.x + seg.propSide * scr.w * seg.propOffset;
             drawRoadProp(worldCfg.propType, px, scr.y, scr.scale);
           }
@@ -3450,7 +3922,8 @@
         for (let i = 0; i < MAX_SPEED_LINES; i++) {
           const l = speedLinePool[i];
           if (!l.active) continue;
-          ctx.strokeStyle = `rgba(255, 255, 255, ${l.alpha.toFixed(2)})`;
+          const idx = Math.max(0, Math.min(LINE_STROKE.length - 1, Math.round(l.alpha * 10)));
+          ctx.strokeStyle = LINE_STROKE[idx];
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.moveTo(l.x, l.y);
@@ -3458,19 +3931,18 @@
           ctx.stroke();
         }
 
-        // Player Car
-        const player = Profiles.getActive();
-        const paint = Profiles.CAR_PAINTS.find(p => p.id === (player ? player.selectedColor : "sunny_yellow")) || Profiles.CAR_PAINTS[0];
+        // Player Car (paint resolved once per race / colour change)
         const carScreenX = viewW * 0.5 + playerX * (viewW * 0.12);
         const carScreenY = viewH * 0.81;
         const carScale = Math.max(0.85, Math.min(1.25, viewW / 680));
-        drawCarOnContext(ctx, carScreenX, carScreenY, carScale, paint, steerAngle, wobbleTimer);
+        drawCarOnContext(ctx, carScreenX, carScreenY, carScale, activeCarPaint, steerAngle, wobbleTimer);
 
         // Launch tyre smoke puffs (rendered above car wheels & visible above controls)
         for (let i = 0; i < MAX_SMOKE; i++) {
           const p = smokePool[i];
           if (!p.active) continue;
-          ctx.fillStyle = `rgba(226, 232, 240, ${p.alpha.toFixed(2)})`;
+          const idx = Math.max(0, Math.min(SMOKE_FILL.length - 1, Math.round(p.alpha * 20)));
+          ctx.fillStyle = SMOKE_FILL[idx];
           ctx.beginPath();
           ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
           ctx.fill();
@@ -3487,6 +3959,9 @@
         }
 
         ctx.restore();
+        if (DEBUG_PERF && window.__MR_ON_RENDER) {
+          try { window.__MR_ON_RENDER(performance.now()); } catch (err) { /* profiling hook only */ }
+        }
       }
 
       function loop(timestamp) {
@@ -3495,7 +3970,13 @@
           // Discard the first sample so a long gap after start/resume cannot spike dt
           lastTimestamp = timestamp;
           settleFrames = Math.max(settleFrames, 2);
+          if (pendingTierResize) {
+            pendingTierResize = false;
+            lastResizeTierId = "";
+            resizeCanvas();
+          }
           render();
+          pausedNeedsDraw = false;
           rafId = window.requestAnimationFrame(loop);
           return;
         }
@@ -3509,37 +3990,77 @@
           frameDt = Math.min(0.05, frameDt);
         }
 
+        let steps = 0;
         if (!paused) {
           accumulator += frameDt;
           // Cap catch-up so a tab-switch cannot dump many physics steps at once
-          let steps = 0;
           while (accumulator >= FIXED_DT && steps < 5) {
             update(FIXED_DT);
             accumulator -= FIXED_DT;
             steps += 1;
           }
           if (accumulator >= FIXED_DT) accumulator = 0;
+          pausedNeedsDraw = true;
         } else {
           accumulator = 0;
         }
 
-        render();
+        // Frame pacing: on high-Hz displays, skip redraws when no physics step ran
+        const needDraw = steps > 0 || settleFrames > 0 || pendingTierResize || (paused && pausedNeedsDraw) || frameDt >= (1 / 55);
+        if (needDraw) {
+          // Apply deferred tier resize before painting to avoid a blank cleared frame
+          if (pendingTierResize) {
+            pendingTierResize = false;
+            lastResizeTierId = "";
+            resizeCanvas();
+          }
+          const paintNow = performance.now();
+          render();
+          // Adaptive controller uses painted-frame intervals (real frame cost)
+          notePaintSample(paintNow, Math.max(frameDt, FIXED_DT));
+          if (paused) pausedNeedsDraw = false;
+        }
         rafId = window.requestAnimationFrame(loop);
       }
 
-      function updateHUD() {
-        document.getElementById("hud-stars").textContent = String(starsCollectedRoad + bonusStarsQuiz);
+      function updateHUD(force) {
+        // Stars always refresh immediately so quiz bonuses never look stale
+        const starsVal = starsCollectedRoad + bonusStarsQuiz;
+        if (force || starsVal !== hudCache.stars) {
+          hudCache.stars = starsVal;
+          document.getElementById("hud-stars").textContent = String(starsVal);
+        }
+
+        const now = performance.now();
+        if (!force && now - hudLastTs < 100) return;
+        hudLastTs = now;
         const displayCp = Math.min(TOTAL_CHECKPOINTS, nextCheckpoint);
-        document.getElementById("hud-cp").textContent = `${displayCp}/${TOTAL_CHECKPOINTS}`;
+        const cpText = `${displayCp}/${TOTAL_CHECKPOINTS}`;
+        if (force || cpText !== hudCache.cp) {
+          hudCache.cp = cpText;
+          document.getElementById("hud-cp").textContent = cpText;
+        }
         const pct = Math.min(100, (position / (CHECKPOINT_INTERVAL_SEGMENTS * TOTAL_CHECKPOINTS * SEGMENT_LENGTH)) * 100);
-        document.getElementById("hud-progress-fill").style.width = `${pct.toFixed(1)}%`;
-        document.getElementById("hud-speed").textContent = `${Math.round(speedKmh)} km/h`;
+        const pctRounded = Math.round(pct * 2) / 2;
+        if (force || pctRounded !== hudCache.pct) {
+          hudCache.pct = pctRounded;
+          document.getElementById("hud-progress-fill").style.width = `${pctRounded}%`;
+        }
+        const speedRounded = Math.round(speedKmh);
+        if (force || speedRounded !== hudCache.speed) {
+          hudCache.speed = speedRounded;
+          document.getElementById("hud-speed").textContent = `${speedRounded} km/h`;
+        }
 
         const comboPill = document.getElementById("hud-combo-pill");
         if (comboStreak >= 2) {
-          comboPill.style.display = "flex";
-          document.getElementById("hud-combo").textContent = `${comboStreak}x`;
-        } else {
+          if (force || comboStreak !== hudCache.combo) {
+            hudCache.combo = comboStreak;
+            comboPill.style.display = "flex";
+            document.getElementById("hud-combo").textContent = `${comboStreak}x`;
+          }
+        } else if (hudCache.combo !== 0) {
+          hudCache.combo = 0;
           comboPill.style.display = "none";
         }
       }
@@ -3613,7 +4134,10 @@
               accumulator = 0;
               settleFrames = 4;
               paused = false;
-              updateHUD();
+              pausedNeedsDraw = true;
+              // Prefer any Auto step-up probe right after a quiz (less visible than mid-drive)
+              openStepUpOpportunity();
+              updateHUD(true);
             }
           }, 1150);
         } else {
@@ -3661,6 +4185,12 @@
         });
       }
 
+      function resolveActivePaint() {
+        const player = Profiles.getActive();
+        const id = player ? player.selectedColor : "sunny_yellow";
+        activeCarPaint = Profiles.CAR_PAINTS.find(p => p.id === id) || Profiles.CAR_PAINTS[0];
+      }
+
       function start(wIdx, lIdx) {
         worldIndex = wIdx;
         levelIndex = lIdx;
@@ -3669,6 +4199,8 @@
 
         buildTrack(wIdx, lIdx);
         clearPools();
+        resolveActivePaint();
+        invalidateSkyCache();
 
         position = 0;
         playerX = 0;
@@ -3689,6 +4221,7 @@
         bestCombo = 0;
         firstTryCorrectCount = 0;
         usedQuestionKeys.clear();
+        hudCache = { stars: -1, cp: "", pct: -1, speed: -1, combo: -1 };
 
         paused = false;
         running = true;
@@ -3696,10 +4229,14 @@
         accumulator = 0;
         settleFrames = 4;
         shakeIntensity = 0;
+        pausedNeedsDraw = true;
+        resetAdaptive();
 
         document.body.classList.add("racing-lock");
+        lastResizeCssW = 0;
+        lastResizeTierId = "";
         resizeCanvas();
-        updateHUD();
+        updateHUD(true);
 
         if (rafId) cancelAnimationFrame(rafId);
         rafId = window.requestAnimationFrame(loop);
@@ -3711,6 +4248,7 @@
         steerLeftHeld = false;
         steerRightHeld = false;
         accumulator = 0;
+        pausedNeedsDraw = true;
       }
 
       function resume() {
@@ -3719,8 +4257,34 @@
         lastTimestamp = 0;
         accumulator = 0;
         settleFrames = 4;
+        pausedNeedsDraw = true;
         // Never carry leftover shake into a resume
         if (wobbleTimer <= 0) shakeIntensity = 0;
+      }
+
+      function getPerfSnapshot() {
+        const cssScale = viewW > 0 ? canvas.width / viewW : 1;
+        return {
+          tier: qualityTier.id,
+          mode: qualityMode(),
+          rememberedAutoTier: rememberedAutoTierId,
+          cssScale: +cssScale.toFixed(3),
+          canvasW: canvas.width,
+          canvasH: canvas.height,
+          pixels: canvas.width * canvas.height,
+          drawDist: qualityTier.drawDist,
+          medianGapMs: +medianGapMs().toFixed(2),
+          paintTargetMs: +paintTargetMs().toFixed(2),
+          goodAccum: +goodFrameAccum.toFixed(2),
+          badAccum: +badFrameAccum.toFixed(2),
+          cooldown: +tierCooldown.toFixed(2),
+          stepUpLockSec: +stepUpLockSec.toFixed(2),
+          stepUpLockTier: stepUpLockTierId,
+          stepUpFails: { ...stepUpFailCount },
+          stepUpOpportunity,
+          probation: probation ? probation.nextId : null,
+          samples: frameGapCount
+        };
       }
 
       function stop() {
@@ -3762,7 +4326,8 @@
         stop,
         setSteer,
         toggleAutoDrive,
-        isAutoDrive: () => autoDrive,
+        syncTierFromSettings,
+        getPerfSnapshot: DEBUG_PERF ? getPerfSnapshot : undefined,
         handleQuestionAnswer,
         repeatQuestionSpeech: () => activeQuestion && Speech.speak(activeQuestion.speechText),
         getCurrentIndices,
@@ -3945,7 +4510,12 @@
         syncToggle("toggle-speech", "lbl-speech", !settings.speechMuted);
         syncToggle("toggle-sfx", "lbl-sfx", settings.sfxEnabled);
         syncToggle("toggle-haptics", "lbl-haptics", settings.hapticsEnabled);
-        syncToggle("toggle-quality", "lbl-quality", settings.highQuality, "HIGH", "LOW");
+        const qMode = settings.qualityMode || (settings.highQuality === false ? "low" : "auto");
+        const qLabel = qMode === "high" ? "HIGH" : (qMode === "low" ? "LOW" : "AUTO");
+        const qBtn = document.getElementById("toggle-quality");
+        const qLbl = document.getElementById("lbl-quality");
+        qBtn.setAttribute("aria-pressed", String(qMode !== "low"));
+        qLbl.textContent = qLabel;
       }
 
       function syncToggle(btnId, lblId, isOn, onText = "ON", offText = "OFF") {
@@ -4206,16 +4776,20 @@
 
       function startConfetti() {
         const cCanvas = document.getElementById("confetti-canvas");
-        const cCtx = cCanvas.getContext("2d");
-        cCanvas.width = window.innerWidth;
-        cCanvas.height = window.innerHeight;
+        const cCtx = cCanvas.getContext("2d", { alpha: true }) || cCanvas.getContext("2d");
+        const cssW = window.innerWidth;
+        const cssH = window.innerHeight;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        cCanvas.width = Math.max(1, Math.floor(cssW * dpr));
+        cCanvas.height = Math.max(1, Math.floor(cssH * dpr));
+        cCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         const count = reduced ? 18 : 75;
         const colors = ["#facc15", "#38bdf8", "#4ade80", "#f472b6", "#c084fc", "#fb923c"];
         const pieces = Array.from({ length: count }, () => ({
-          x: Math.random() * cCanvas.width,
-          y: Math.random() * -cCanvas.height,
+          x: Math.random() * cssW,
+          y: Math.random() * -cssH,
           w: 8 + Math.random() * 6,
           h: 5 + Math.random() * 5,
           vy: 90 + Math.random() * 160,
@@ -4225,14 +4799,14 @@
         }));
 
         function tick() {
-          cCtx.clearRect(0, 0, cCanvas.width, cCanvas.height);
+          cCtx.clearRect(0, 0, cssW, cssH);
           for (const p of pieces) {
             p.x += p.vx * 0.016;
             p.y += p.vy * 0.016;
             p.rot += 0.06;
-            if (p.y > cCanvas.height) {
+            if (p.y > cssH) {
               p.y = -12;
-              p.x = Math.random() * cCanvas.width;
+              p.x = Math.random() * cssW;
             }
             cCtx.save();
             cCtx.translate(p.x, p.y);
@@ -4393,8 +4967,8 @@
         });
 
         document.getElementById("toggle-quality").addEventListener("click", () => {
-          const s = Profiles.getSettings();
-          Profiles.updateSetting("highQuality", !s.highQuality);
+          Profiles.cycleQualityMode();
+          Race.syncTierFromSettings();
           renderWelcomeScreen();
         });
 
@@ -4633,6 +5207,11 @@
         showResultsScreen
       };
     })();
+
+    // Debug/profiling surface only when ?debug=1 is present
+    if (/(?:\?|&)debug=1(?:&|$)/.test(String(window.location && window.location.search || ""))) {
+      window.MathsRacer = { Storage, Profiles, QuestionEngine, Speech, AudioFX, Race, UI };
+    }
 
     window.addEventListener("DOMContentLoaded", () => {
       UI.init();
