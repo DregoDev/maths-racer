@@ -2789,6 +2789,10 @@
       let currentQuestionFirstTry = true;
       let activeQuestion = null;
       let usedQuestionKeys = new Set();
+      // Quiz resolve lock + advance timer (prevents multi-tap skipping checkpoints)
+      let questionResolved = false;
+      let quizEpoch = 0;
+      let quizAdvanceTimer = null;
 
       // View metrics + adaptive quality
       let viewW = 800;
@@ -4065,12 +4069,32 @@
         }
       }
 
+      function clearQuizAdvanceTimer() {
+        if (quizAdvanceTimer != null) {
+          clearTimeout(quizAdvanceTimer);
+          quizAdvanceTimer = null;
+        }
+      }
+
+      function invalidateQuizSession() {
+        // Bump epoch so any pending praise timeout is a no-op; unlock for a fresh quiz.
+        clearQuizAdvanceTimer();
+        quizEpoch += 1;
+        questionResolved = false;
+        activeQuestion = null;
+      }
+
       function triggerCheckpoint(cpIndex) {
         paused = true;
         speedKmh = 0;
         steerLeftHeld = false;
         steerRightHeld = false;
         AudioFX.checkpointGate();
+
+        // Fresh quiz window — drop any stale advance from a prior gate / quit
+        clearQuizAdvanceTimer();
+        questionResolved = false;
+        quizEpoch += 1;
 
         const player = Profiles.getActive();
         activeQuestion = QuestionEngine.generate(
@@ -4086,13 +4110,20 @@
       }
 
       function handleQuestionAnswer(chosenVal, btnEl) {
-        if (!activeQuestion) return;
+        // Exactly one resolving (correct) answer per quiz; ignore repeats / disabled taps
+        if (!activeQuestion || questionResolved || !running) return;
+        if (btnEl && (btnEl.disabled || btnEl.classList.contains("wrong") || btnEl.classList.contains("correct"))) {
+          return;
+        }
+
         const player = Profiles.getActive();
         const playerName = player ? player.name : "Racer";
         const isCorrect = chosenVal === activeQuestion.answer;
 
         if (isCorrect) {
-          btnEl.classList.add("correct");
+          // Lock handler + all buttons synchronously before any side effects / timeout
+          questionResolved = true;
+          UI.lockQuestionAnswers(btnEl);
           AudioFX.correctAnswer();
 
           if (currentQuestionFirstTry) {
@@ -4119,8 +4150,17 @@
           UI.showQuestionFeedback(true, praise);
           Speech.speak(`Awesome job ${playerName}!`);
 
-          setTimeout(() => {
+          const epochAtResolve = quizEpoch;
+          clearQuizAdvanceTimer();
+          quizAdvanceTimer = setTimeout(() => {
+            quizAdvanceTimer = null;
+            // Ignore if quit / restart / a newer quiz invalidated this resolve
+            if (epochAtResolve !== quizEpoch || !running || !questionResolved) return;
+
             UI.hideQuestionOverlay();
+            activeQuestion = null;
+            questionResolved = false;
+
             if (nextCheckpoint >= TOTAL_CHECKPOINTS) {
               finishRace();
             } else {
@@ -4161,6 +4201,9 @@
       }
 
       function finishRace() {
+        clearQuizAdvanceTimer();
+        questionResolved = false;
+        activeQuestion = null;
         running = false;
         if (rafId) cancelAnimationFrame(rafId);
         document.body.classList.remove("racing-lock");
@@ -4192,6 +4235,9 @@
       }
 
       function start(wIdx, lIdx) {
+        // Drop any in-flight quiz advance from a previous race / restart
+        invalidateQuizSession();
+
         worldIndex = wIdx;
         levelIndex = lIdx;
         worldCfg = QuestionEngine.WORLDS[wIdx];
@@ -4288,6 +4334,8 @@
       }
 
       function stop() {
+        // Cancel pending quiz advance so quit mid-praise cannot finish/skip
+        invalidateQuizSession();
         running = false;
         paused = false;
         if (rafId) cancelAnimationFrame(rafId);
@@ -4755,13 +4803,31 @@
           btn.type = "button";
           btn.className = "answer-btn";
           btn.textContent = String(choice);
-          btn.addEventListener("click", () => {
+          // Single activation path; Race handler also guards against re-entry.
+          // pointerup+click can both fire on some devices — handler lock absorbs that.
+          const activate = (e) => {
+            if (e && e.type === "pointerup" && e.pointerType === "mouse") return;
+            if (e && typeof e.preventDefault === "function" && e.type === "pointerup") {
+              // Suppress the compatibility mouse click after touch/pen
+              e.preventDefault();
+            }
             Race.handleQuestionAnswer(choice, btn);
-          });
+          };
+          btn.addEventListener("pointerup", activate);
+          btn.addEventListener("click", activate);
           grid.appendChild(btn);
         });
 
         document.getElementById("overlay-question").classList.add("active");
+      }
+
+      function lockQuestionAnswers(correctBtn) {
+        const grid = document.getElementById("q-answers-grid");
+        if (!grid) return;
+        grid.querySelectorAll("button.answer-btn").forEach((btn) => {
+          btn.disabled = true;
+          if (correctBtn && btn === correctBtn) btn.classList.add("correct");
+        });
       }
 
       function showQuestionFeedback(isSuccess, text) {
@@ -5159,6 +5225,7 @@
 
         document.getElementById("btn-quit-race").addEventListener("click", () => {
           document.getElementById("overlay-pause").classList.remove("active");
+          hideQuestionOverlay();
           Race.stop();
           showScreen("screen-worlds");
           renderWorldSelectScreen();
@@ -5202,6 +5269,7 @@
       return {
         init,
         showQuestionOverlay,
+        lockQuestionAnswers,
         showQuestionFeedback,
         hideQuestionOverlay,
         showResultsScreen
